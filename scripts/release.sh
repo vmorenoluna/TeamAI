@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Resolve the repo root once: later steps cd around, so $0 may be relative.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
 VERSION="${1:-}"
 if [ -z "$VERSION" ]; then
   echo "Usage: ./scripts/release.sh <version>"
@@ -20,7 +23,7 @@ fi
 echo "🏷️  Bumping to v$VERSION..."
 
 # Update package.json
-cd "$(dirname "$0")/../teamai"
+cd "$REPO_ROOT/teamai"
 node -e "
   const pkg = require('./package.json');
   const old = pkg.version;
@@ -55,8 +58,10 @@ node -e "
 "
 
 # Stage and commit
-cd "$(dirname "$0")/.."
-git add teamai/package.json teamai/CHANGELOG.md
+cd "$REPO_ROOT"
+# Keep the lockfile in sync with the bumped version (the pre-commit hook verifies it)
+(cd teamai && npm install --package-lock-only --ignore-scripts >/dev/null)
+git add teamai/package.json teamai/package-lock.json teamai/CHANGELOG.md
 git commit -m "chore: bump version to $VERSION" || echo "  (no changes to commit — version may already be $VERSION)"
 
 # Create tag
