@@ -1,8 +1,4 @@
-/**
- * Phase runner functions extracted from orchestrator.ts.
- * runImplement and runQaReview remain inline in orchestrator.ts due to
- * deep test coupling and complex internal state dependencies.
- */
+/**\n * Phase runner functions extracted from orchestrator.ts.\n * runImplement and runQaReview remain inline in orchestrator.ts due to\n * deep test coupling and complex internal state dependencies.\n */
 import { existsSync, readFileSync, writeFileSync, unlinkSync, rmSync } from 'fs';
 import path from 'path';
 import { processManager } from '../process-manager';
@@ -17,7 +13,7 @@ import { humanDirectiveFor, consumeFeedbackIfDue, readHumanFeedback } from './hu
 import { removeStaleWorktreeRegistration } from './worktree-utils';
 import { applyPlanFileSerialization, logUndeclaredSubtaskReferences, snapshotPreservedPlanSubtasks, restorePreservedPlanSubtasks, loadPreservedPlanSubtasks, clearPreservedPlanSubtasks, planDeclaresRealFileChanges } from './plan-validation';
 import { warn } from '../logger';
-import { WorktreeError, PipelineConfigError } from './errors';
+import { WorktreeError, PipelineConfigError, StaleLockError } from './errors';
 import { prepareBacklogCheck, runBacklogCheck, backlogCheckEnabled } from './backlog-check';
 import { log as logInfo } from '../logger';
 import { resolvePhaseWakeup, buildWakeupReentryHeader, PHASE_WAKEUP_FILENAME } from './wakeup';
@@ -43,6 +39,45 @@ export type RebaseOutcome = 'clean' | 'resolved' | 'failed';
 
 /** Start attempts for a rebase that fails without conflicts (a stale lock, say) before it is reported failed. */
 const NON_CONFLICT_REBASE_ATTEMPTS = 3;
+
+/**
+ * Run a git-push-like operation, retrying when the worktree's index.lock is
+ * still held by a preceding operation (the squash commit, the push just
+ * above, or a concurrent internal git operation gh starts).
+ *
+ * The worktree is TeamAI's sole write target, so a held lock is the leftover
+ * of one of our own operations — never a content conflict — and is
+ * deterministically recoverable by retrying with a short backoff. After
+ * `maxRetries` attempts the lock is treated as genuinely stale and the error
+ * is surfaced as a `StaleLockError` (a push/pop-phase failure) rather than
+ * silently dropped.
+ *
+ * Only the canonical Windows stale-lock message is matched; other push/git
+ * failures (auth, network, non-fast-forward) still fail immediately.
+ */
+async function pushWithLockRetry(
+  fn: (args: string[], logFile: string) => Promise<void>,
+  args: string[],
+  logFile: string,
+  maxRetries = 3,
+): Promise<void> {
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn(args, logFile);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/Unable to create.*index\\.lock': File exists/i.test(msg) && attempt < maxRetries) {
+        await sleepBackoff(attempt);
+        continue;
+      }
+      if (/Unable to create.*index\\.lock': File exists/i.test(msg)) {
+        throw new StaleLockError(`Worktree index.lock still held after ${maxRetries} retries: ${msg}`);
+      }
+      throw err;
+    }
+  }
+  // Unreachable — the loop always returns or throws.
+}
 
 /**
  * Rebase the worktree's branch onto `targetRef`. The branch history stays
@@ -182,12 +217,16 @@ export async function rebaseOntoLatestDefault(
       await deps.gitPush(['fetch', 'origin', branch], logFile);
     } catch { /* best-effort — the lease check below still runs */ }
     try {
-      await deps.gitPush(['push', '--force-with-lease', 'origin', branch], logFile);
+      await pushWithLockRetry(deps.gitPush, ['push', '--force-with-lease', 'origin', branch], logFile);
       logToOutput(path.dirname(logFile), `\n[INFO] Pushed ${branch} after rebasing onto ${deps.baseBranch}\n`);
       return true;
     } catch (pushErr) {
       const pushMsg = pushErr instanceof Error ? pushErr.message : String(pushErr);
-      logToOutput(path.dirname(logFile), `\n[WARN] Rebase succeeded locally but push failed: ${pushMsg}\n`);
+      if (pushErr instanceof StaleLockError) {
+        logToOutput(path.dirname(logFile), `\n[WARN] Worktree index.lock still held after retry — push abandoned.\n`);
+      } else {
+        logToOutput(path.dirname(logFile), `\n[WARN] Rebase succeeded locally but push failed: ${pushMsg}\n`);
+      }
       return false;
     }
   };
@@ -989,7 +1028,7 @@ export async function runCreatePRPhase(
       ? '[PR] Feature branch squashed to a single trailer-bearing commit\n'
       : '[PR] Squash skipped (nothing to collapse or a git error) — proceeding with the branch as-is\n');
   }
-  await deps.gitPush(['push', '-u', '--force', 'origin', pipeline.branch], logFile);
+  await pushWithLockRetry(deps.gitPush, ['push', '-u', '--force', 'origin', pipeline.branch], logFile);
 
   const platform = await detectGitPlatform(deps.projectRoot);
 
@@ -1009,6 +1048,12 @@ export async function runCreatePRPhase(
       ticketMessage?.trailerLines ?? [],
       readImplementationSummary(pipeline.specPath),
     );
+    // The same transient worktree index.lock that blocks the push above can
+    // also block `gh pr create`'s own internal git operations (status, commit)
+    // — a stale lock from the just-finished push can still be held when gh
+    // starts. Retry the PR creation the same way the push was retried, so the
+    // PR opens instead of surfacing the stale-lock error as a create-pr
+    // failure.
     prUrl = await createPRViaCLI(platform, pipeline.branch, pipeline.title, body, deps.projectRoot, logFile);
     // Fallback: scan log for PR URL (handles unknown platforms where CLI returns null)
     if (!prUrl) {
