@@ -1,25 +1,8 @@
-/**
- * Structured error types for orchestrator pipeline failures (T14).
- *
- * Replaces plain `new Error(...)` throws with typed errors that carry
- * machine-readable `code` properties.  Message strings are preserved
- * verbatim so existing test assertions (`rejects.toThrow('...')`) and
- * log output remain compatible.
- *
- * Usage:
- *   throw new TaskStateError('Task abc not found', 'TASK_NOT_FOUND');
- *
- * Catch sites can discriminate:
- *   if (err instanceof TaskStateError) { ... }
- *   if (err instanceof RateLimitError) { ... }  // existing, in rate-limit.ts
- */
+/**\n * Structured error types for orchestrator pipeline failures (T14).\n *\n * Replaces plain `new Error(...)` throws with typed errors that carry\n * machine-readable `code` properties.  Message strings are preserved\n * verbatim so existing test assertions (`rejects.toThrow('...')`) and\n * log output remain compatible.\n *\n * Usage:\n *   throw new TaskStateError('Task abc not found', 'TASK_NOT_FOUND');\n *\n * Catch sites can discriminate:\n *   if (err instanceof TaskStateError) { ... }\n *   if (err instanceof RateLimitError) { ... }  // existing, in rate-limit.ts\n */
 
 // ── Base class ─────────────────────────────────────────────────────────────
 
-/**
- * Base class for all orchestrator errors.
- * Carries a machine-readable `code` for programmatic handling.
- */
+/**\n * Base class for all orchestrator errors.\n * Carries a machine-readable `code` for programmatic handling.\n */
 export class OrchestratorError extends Error {
   constructor(message: string, public readonly code: string) {
     super(message);
@@ -83,6 +66,19 @@ export class PushVerificationError extends OrchestratorError {
   constructor(message: string, code = 'PUSH_FAILED') {
     super(message, code);
     this.name = 'PushVerificationError';
+  }
+}
+
+/**
+ * Thrown when a git operation on the worktree failed with a stale/held
+ * index.lock (another git process still holding the worktree's index).
+ * Not a content error — deterministically recoverable by retrying after a
+ * short backoff.
+ */
+export class StaleLockError extends OrchestratorError {
+  constructor(message: string) {
+    super(message, 'STALE_LOCK');
+    this.name = 'StaleLockError';
   }
 }
 
