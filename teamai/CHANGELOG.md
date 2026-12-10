@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-10
+
 - Container mode now refuses a Docker that serves Windows containers instead of misbehaving later. Container mode needs Linux containers (it runs `sh -c`, uses POSIX paths under `/workspaces` and a devcontainer remote user); Docker on a Mac or on Windows in Linux mode is fine. With the default automatic mode, TeamAI logs one warning and runs without a container; with container mode enabled explicitly, starting a task fails with a message to switch Docker to Linux containers (or disable container mode) rather than the misleading "Docker is not running", and auto mode leaves the task in the backlog
 
 - Conflicting rebases are finished correctly with and without Docker. In container mode the orchestrator decided from a host-side check of a container path that no rebase was in progress, skipped the final `git rebase --continue` and pushed the branch while the worktree was still stopped mid-rebase. "In progress" is now asked of git itself (`REBASE_HEAD` / `CHERRY_PICK_HEAD`), hooks are bypassed with a path valid on every platform (not `/dev/null`), and the `post_integration` checks run inside the container in container mode, where the project's toolchain lives, and on the host otherwise. A containerised check that times out is stopped inside the container (every process of the run is signalled), not just abandoned
