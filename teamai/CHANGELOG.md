@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- A subtask whose deliverable is a file under the task's spec directory (`.teamai/<slug>/…`, e.g. probe or sweep output) no longer fails deliverable verification as "missing". The check looked for it inside the worktree, which never contains the spec directory, so a correct, finished subtask burned its three retries and failed the whole task. Such a file is now resolved against the project root and accepted once it exists; it is never committed, so no commit or freshness check applies. The plan instructions now say to write these paths as `.teamai/<slug>/<file>`
+
 ## [0.5.0] — 2026-12-10
 
 - Container mode now refuses a Docker that serves Windows containers instead of misbehaving later. Container mode needs Linux containers (it runs `sh -c`, uses POSIX paths under `/workspaces` and a devcontainer remote user); Docker on a Mac or on Windows in Linux mode is fine. With the default automatic mode, TeamAI logs one warning and runs without a container; with container mode enabled explicitly, starting a task fails with a message to switch Docker to Linux containers (or disable container mode) rather than the misleading "Docker is not running", and auto mode leaves the task in the backlog

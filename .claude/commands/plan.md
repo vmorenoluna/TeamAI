@@ -164,6 +164,11 @@ Rules:
   specify paths relative to the repository root (e.g. `docs/analysis.md`, not
   `/absolute/path/to/docs/analysis.md`). The orchestrator resolves these against
   the worktree root at verification time.
+  **Exception — a file under the spec directory** (`$TEAMAI_SPEC_DIR`: probe output, sweep
+  summaries, job logs): write it as `.teamai/<slug>/<file>`. It is not in the worktree and
+  `.teamai/*` is never committed, so the orchestrator resolves that notation against the
+  project root and accepts the file when it exists, with no commit and no freshness check.
+  Do not tell the coder to `git add -f` such a file.
 - **`files_to_create` must be a fixed, static filename — never a date/timestamp
   placeholder the coder is expected to substitute.** Writing `evidence-YYYY-MM-DD.log`
   and telling the coder "use the actual run date" produces a file that will never
