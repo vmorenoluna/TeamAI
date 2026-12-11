@@ -268,6 +268,42 @@ describe('verifySubtaskDeliverables', () => {
     const r = await verifySubtaskDeliverables(makePipeline(), makeDeps(), makeSubtask({ files_to_create: ['out/a.txt'] }), cwd);
     expect(r).toBe('ok');
   });
+
+  describe('a .teamai/<slug>/ deliverable (the spec directory copy)', () => {
+    let projectRoot: string;
+    let slugDir: string;
+    const rel = '.teamai/my-slug/probe/result.txt';
+
+    beforeEach(() => {
+      projectRoot = join(specDir, '..', 'project');
+      slugDir = join(projectRoot, '.teamai', 'my-slug');
+      mkdirSync(join(slugDir, 'probe'), { recursive: true });
+    });
+
+    it('is found under the project root, not the worktree, and needs no commit', async () => {
+      writeFileSync(join(slugDir, 'probe/result.txt'), 'x');
+      execGitCapture.mockImplementation(() => { throw new Error('git must not be consulted'); });
+      const pipeline = makePipeline({ specPath: slugDir });
+      const r = await verifySubtaskDeliverables(pipeline, makeDeps(), makeSubtask({ id: 9, files_to_create: [rel] }), cwd);
+      expect(r).toBe('ok');
+      expect(pipeline.deliverableFailCounts?.[9]).toBeUndefined();
+    });
+
+    it('is still reported missing when the spec directory lacks it', async () => {
+      const pipeline = makePipeline({ specPath: slugDir });
+      const r = await verifySubtaskDeliverables(pipeline, makeDeps(), makeSubtask({ id: 9, files_to_create: [rel] }), cwd);
+      expect(r).toBe('incomplete');
+      expect(pipeline.deliverableFailCounts?.[9]).toBe(1);
+    });
+
+    it('is not satisfied by a lookalike file inside the worktree', async () => {
+      mkdirSync(join(cwd, '.teamai/my-slug/probe'), { recursive: true });
+      writeFileSync(join(cwd, rel), 'x');
+      const pipeline = makePipeline({ specPath: slugDir });
+      const r = await verifySubtaskDeliverables(pipeline, makeDeps(), makeSubtask({ id: 9, files_to_create: [rel] }), cwd);
+      expect(r).toBe('incomplete');
+    });
+  });
 });
 
 describe('checkSubtaskScope', () => {

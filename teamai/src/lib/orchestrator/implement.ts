@@ -753,12 +753,25 @@ export function relevantDeliverables(filesToCreate: string[], filesToFix: string
  */
 export type DeliverableState = 'missing' | 'uncommitted' | 'stale' | 'ok';
 
+/** A `files_to_create` path written as `.teamai/<slug>/…` (the notation the wakeup
+ *  contract uses for a file under `$TEAMAI_SPEC_DIR`). */
+function isSpecDirPath(file: string): boolean {
+  return /^(\.\/)?\.teamai\//.test(file.replace(/\\/g, '/'));
+}
+
 export async function deliverableState(
   cwd: string,
   file: string,
   execGitCapture: ImplementDeps['execGitCapture'],
   reworkFloorSec: number | null,
+  specPath?: string,
 ): Promise<DeliverableState> {
+  // A `.teamai/<slug>/…` deliverable is the task's spec-directory copy under the
+  // project root, which no worktree contains, and `.teamai/*` is never committed.
+  // Its existence is the whole check: there is no branch state to read.
+  if (specPath && isSpecDirPath(file)) {
+    return existsSync(path.join(path.resolve(specPath, '..', '..'), file)) ? 'ok' : 'missing';
+  }
   if (!existsSync(path.join(cwd, file))) return 'missing';
   try {
     const status = (await execGitCapture(['status', '--porcelain', '--untracked-files=all', '--', file], cwd)).trim();
@@ -881,7 +894,7 @@ export async function reconcileSubtaskCompletionFromDeliverables(
     let allDone = true;
     for (const f of s.files_to_create) {
       const state = execGitCapture
-        ? await deliverableState(cwd, f, execGitCapture, mustBeFresh.has(f) ? floor : null)
+        ? await deliverableState(cwd, f, execGitCapture, mustBeFresh.has(f) ? floor : null, specPath)
         : (existsSync(path.join(cwd, f)) ? 'ok' : 'missing');
       if (state !== 'ok') { allDone = false; break; }
     }
@@ -1881,7 +1894,7 @@ export async function verifySubtaskDeliverables(
   const mustBeFresh = new Set(subtask.qa_flagged
     ? relevantDeliverables(filesToCreate, reworkFilesToFix(pipeline.specPath))
     : []);
-  const stateOf = (f: string) => deliverableState(cwd, f, deps.execGitCapture, mustBeFresh.has(f) ? floor : null);
+  const stateOf = (f: string) => deliverableState(cwd, f, deps.execGitCapture, mustBeFresh.has(f) ? floor : null, pipeline.specPath);
   let skipCompletion = false;
   for (const file of filesToCreate) {
     const state = await stateOf(file);
