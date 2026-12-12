@@ -287,8 +287,13 @@ export async function driveReplay(deps: ReplayDeps, o: ReplayOptions): Promise<v
           try {
             await deps.execGit([o.kind, '--skip'], wt);
           } catch (skipErr) {
-            // The operation ended on its own (the continue finished it): nothing left to skip.
-            if (!/no (?:rebase|cherry-pick) in progress/i.test(String((skipErr as Error)?.message ?? skipErr))) throw skipErr;
+            // Not an error: the operation ended on its own (the continue finished it, nothing
+            // left to skip), or the skip moved on to the next commit and that one is itself
+            // empty (e.g. an empty verification commit at the end of a subtask branch), so git
+            // stops there with "The previous cherry-pick is now empty". The operation is still
+            // in progress at that stop; the next loop pass finishes or skips it.
+            const skipMsg = String((skipErr as Error)?.message ?? skipErr);
+            if (!/no (?:rebase|cherry-pick) in progress|previous cherry-pick is now empty/i.test(skipMsg)) throw skipErr;
           }
         }
       }
