@@ -354,6 +354,18 @@ function removeIfStaleIndexLock(reported: string, projectRoot: string): boolean 
 }
 
 /**
+ * `git cherry-pick <range>` writes its `sequencer/` state before it takes the
+ * index lock, so an attempt that died on the lock leaves a cherry-pick "in
+ * progress" with nothing applied, and an identical retry is refused with
+ * "cherry-pick is already in progress". Forget that state before retrying a
+ * cherry-pick start. `--quit` never touches the index or working tree.
+ */
+async function forgetFailedCherryPickStart(args: string[], hostCwd: string, projectRoot: string): Promise<void> {
+  if (args[0] !== 'cherry-pick' || args.some(a => /^--(continue|abort|quit|skip)$/.test(a))) return;
+  try { await execGitOnce(['cherry-pick', '--quit'], hostCwd, projectRoot); } catch { /* best-effort */ }
+}
+
+/**
  * Run a git command, recovering from a held or abandoned `index.lock`. The
  * worktree is TeamAI's own write target, so a lock is either a concurrent
  * operation that is about to finish (retry with backoff) or the leftover of a
@@ -372,10 +384,12 @@ async function execGitUnqueued(args: string[], hostCwd: string, projectRoot: str
       const delay = indexLockRecovery.retryDelaysMs[attempt];
       if (delay !== undefined) {
         await new Promise(r => setTimeout(r, delay));
+        await forgetFailedCherryPickStart(args, hostCwd, projectRoot);
         continue;
       }
       if (!removedStale && removeIfStaleIndexLock(match[1], projectRoot)) {
         removedStale = true;
+        await forgetFailedCherryPickStart(args, hostCwd, projectRoot);
         continue;
       }
       throw err;
