@@ -179,6 +179,19 @@ describe('driveReplay', () => {
     await expect(g.drive()).resolves.toBeUndefined();
   });
 
+  it('keeps going when the skip lands on a next commit that is itself empty', async () => {
+    // Real git: `cherry-pick --skip` moves on to the next pick, which is an empty commit, and stops
+    // there with "The previous cherry-pick is now empty" (non-zero exit) while still in progress.
+    const g = scriptedGit([1, 0], { kind: 'cherry-pick', started: true, emptyCommitAt: 0 });
+    const base = g.deps.execGit.getMockImplementation()!;
+    g.deps.execGit.mockImplementation(async (args: string[]) => {
+      await base(args);
+      if (args.includes('--skip')) throw new Error('The previous cherry-pick is now empty, possibly due to conflict resolution.');
+    });
+    await expect(g.drive()).resolves.toBeUndefined();
+    expect(g.flat().some(c => c === 'cherry-pick --abort')).toBe(false);
+  });
+
   it('drives a cherry-pick with the cherry-pick commands and the resolve-cherry-pick command', async () => {
     const g = scriptedGit([1], { kind: 'cherry-pick', started: true, emptyCommitAt: undefined });
     await g.drive();
