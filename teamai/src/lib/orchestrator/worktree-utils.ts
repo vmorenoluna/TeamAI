@@ -1,6 +1,6 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { existsSync, readFileSync, writeFileSync, unlinkSync, renameSync, rmSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, unlinkSync, renameSync, rmSync, statSync } from 'fs';
 import path from 'path';
 import { readContainerConfig, readContainerRemoteUser, containerManager, hostToContainerPath } from '../container-manager';
 import { getToolPath } from '../tool-checker';
@@ -310,7 +310,80 @@ export function execGit(args: string[], hostCwd: string, projectRoot: string): P
   return isQueuedGitCommand(args) ? enqueueGit(projectRoot, run) : run();
 }
 
+/**
+ * Tuning for {@link execGitUnqueued}'s `index.lock` recovery. Exported (mutable)
+ * so tests can shrink the delays.
+ */
+export const indexLockRecovery = {
+  /** Waits between retries while the lock might still be held by a live git process. */
+  retryDelaysMs: [500, 1500, 3000],
+  /** A 0-byte lock at least this old, still present after the retries, is a leftover of a dead process. */
+  staleAfterMs: 60_000,
+};
+
+const INDEX_LOCK_RE = /Unable to create '([^']*index\.lock)': File exists/;
+
+/**
+ * Host path of the lock named in a git error. Git reports the path as its own
+ * process sees it, so under docker exec it is a container path
+ * (`/workspaces/proj/.git/worktrees/x/index.lock`); remap it onto the host's
+ * `<projectRoot>/.git`. Null when it is not an index.lock inside a `.git` dir.
+ */
+function hostIndexLockPath(reported: string, projectRoot: string): string | null {
+  const norm = reported.replace(/\\/g, '/');
+  const gitIdx = norm.lastIndexOf('/.git/');
+  if (gitIdx < 0) return null;
+  if (existsSync(reported)) return reported;
+  const mapped = path.join(projectRoot, '.git', norm.slice(gitIdx + '/.git/'.length));
+  return existsSync(mapped) ? mapped : null;
+}
+
+/** Remove the lock if it is provably abandoned (empty, and older than staleAfterMs). */
+function removeIfStaleIndexLock(reported: string, projectRoot: string): boolean {
+  const lock = hostIndexLockPath(reported, projectRoot);
+  if (!lock) return false;
+  try {
+    const st = statSync(lock);
+    if (st.size !== 0 || Date.now() - st.mtimeMs < indexLockRecovery.staleAfterMs) return false;
+    unlinkSync(lock);
+    logWarn('git', `Removed stale index.lock (${Math.round((Date.now() - st.mtimeMs) / 60_000)} min old, 0 bytes): ${lock}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run a git command, recovering from a held or abandoned `index.lock`. The
+ * worktree is TeamAI's own write target, so a lock is either a concurrent
+ * operation that is about to finish (retry with backoff) or the leftover of a
+ * process that died holding it (an empty lock that stays old: removed, then one
+ * more attempt). Any other failure, or a lock that is non-empty or recent
+ * after the retries, is rethrown unchanged.
+ */
 async function execGitUnqueued(args: string[], hostCwd: string, projectRoot: string): Promise<string> {
+  let removedStale = false;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await execGitOnce(args, hostCwd, projectRoot);
+    } catch (err) {
+      const match = INDEX_LOCK_RE.exec(err instanceof Error ? err.message : String(err));
+      if (!match) throw err;
+      const delay = indexLockRecovery.retryDelaysMs[attempt];
+      if (delay !== undefined) {
+        await new Promise(r => setTimeout(r, delay));
+        continue;
+      }
+      if (!removedStale && removeIfStaleIndexLock(match[1], projectRoot)) {
+        removedStale = true;
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function execGitOnce(args: string[], hostCwd: string, projectRoot: string): Promise<string> {
   if (readContainerConfig(projectRoot).enabled && args[0] !== 'worktree') {
     const info = await containerManager.getRunningContainer(projectRoot);
     if (info) {
