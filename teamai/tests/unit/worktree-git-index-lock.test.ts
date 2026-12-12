@@ -72,7 +72,7 @@ describe('git index.lock recovery', () => {
     writeFileSync(lock, '');
     age(10 * 60_000);
     script([{ ok: false, message: lockError(lock) }, { ok: false, message: lockError(lock) }, { ok: false, message: lockError(lock) }, { ok: true }]);
-    await execGit(['cherry-pick', 'a..b'], root, root);
+    await execGit(['add', '-A'], root, root);
     expect(existsSync(lock)).toBe(false);
     expect(mockExecFile).toHaveBeenCalledTimes(4);
   });
@@ -113,5 +113,21 @@ describe('git index.lock recovery', () => {
     script([{ ok: false, message: lockError(lock) }]);
     await expect(execGit(['add', '-A'], root, root)).rejects.toThrow(/index\.lock/);
     expect(mockExecFile).toHaveBeenCalledTimes(4);
+  });
+
+  it('forgets a half-started cherry-pick before retrying it on a lock error', async () => {
+    writeFileSync(lock, '');
+    script([{ ok: false, message: lockError(lock) }, { ok: true }, { ok: true }]);
+    await execGit(['cherry-pick', 'a..b'], root, root);
+    const calls = mockExecFile.mock.calls.map(c => (c[1] as string[]).join(' '));
+    expect(calls).toEqual(['cherry-pick a..b', 'cherry-pick --quit', 'cherry-pick a..b']);
+  });
+
+  it('does not quit anything when the retried command is not a cherry-pick start', async () => {
+    writeFileSync(lock, '');
+    script([{ ok: false, message: lockError(lock) }, { ok: true }]);
+    await execGit(['cherry-pick', '--continue'], root, root);
+    const calls = mockExecFile.mock.calls.map(c => (c[1] as string[]).join(' '));
+    expect(calls).toEqual(['cherry-pick --continue', 'cherry-pick --continue']);
   });
 });
