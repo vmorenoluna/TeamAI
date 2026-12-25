@@ -139,6 +139,9 @@ export async function rebaseResolvingConflicts(
  * Rebase the feature branch onto the latest origin/master before merge/PR,
  * then push the result ourselves.
  *
+ * Auto-commits a dirty worktree (WIP commit) first, before the skip check
+ * below, so uncommitted work is never mistaken for an empty branch.
+ *
  * Skips the rebase entirely when origin/<baseBranch> has not advanced
  * past the worktree's HEAD — saves a redundant merger spawn and test
  * suite run for a no-op (#3).
@@ -194,6 +197,29 @@ export async function rebaseOntoLatestDefault(
     logToOutput(path.dirname(logFile), `\n[WARN] Could not fetch origin/${deps.baseBranch} — proceeding with rebase anyway\n`);
   }
 
+  // `git rebase` refuses to even start against a dirty worktree — not a
+  // content conflict, just an uncommitted leftover (most commonly a coder
+  // session that ended without committing). This is deterministically
+  // fixable without an agent: auto-commit it first, matching the same
+  // WIP-commit safety net used elsewhere (implement.ts's COMMIT-GUARD,
+  // artifact-commit.ts's pre-squash commit) — a session's real work should
+  // never be lost to a failed rebase precheck. `.teamai` is excluded since
+  // pipeline artifacts are the orchestrator's responsibility, not a coder
+  // commit's, mirroring COMMIT-GUARD's own exclusion.
+  // This runs BEFORE the skip check below: a branch whose work is only
+  // uncommitted must never be read as empty by hasCommitsBeyondBase.
+  try {
+    const status = (await deps.execGitCapture(['status', '--porcelain'], worktreePath)).trim();
+    if (status && !resuming) {
+      await deps.execGit(['add', '-A', '--', '.', ':!.teamai'], worktreePath);
+      await deps.execGit(['commit', '--no-verify', '-m', 'WIP: auto-commit uncommitted changes before rebase'], worktreePath);
+      logToOutput(path.dirname(logFile), `\n[INFO] Worktree had uncommitted changes — auto-committed before rebasing onto ${deps.baseBranch}\n`);
+    }
+  } catch (guardErr) {
+    const guardMsg = guardErr instanceof Error ? guardErr.message : String(guardErr);
+    logToOutput(path.dirname(logFile), `\n[WARN] Could not auto-commit dirty worktree before rebase: ${guardMsg}\n`);
+  }
+
   // Skip rebase when origin/<baseBranch> has not advanced past HEAD.
   // This avoids spawning a redundant merger + full test suite for a no-op,
   // which was wasting sessions on nearly every phase transition (#3).
@@ -233,27 +259,6 @@ export async function rebaseOntoLatestDefault(
       return false;
     }
   };
-
-  // `git rebase` refuses to even start against a dirty worktree — not a
-  // content conflict, just an uncommitted leftover (most commonly a coder
-  // session that ended without committing). This is deterministically
-  // fixable without an agent: auto-commit it first, matching the same
-  // WIP-commit safety net used elsewhere (implement.ts's COMMIT-GUARD,
-  // artifact-commit.ts's pre-squash commit) — a session's real work should
-  // never be lost to a failed rebase precheck. `.teamai` is excluded since
-  // pipeline artifacts are the orchestrator's responsibility, not a coder
-  // commit's, mirroring COMMIT-GUARD's own exclusion.
-  try {
-    const status = (await deps.execGitCapture(['status', '--porcelain'], worktreePath)).trim();
-    if (status && !resuming) {
-      await deps.execGit(['add', '-A', '--', '.', ':!.teamai'], worktreePath);
-      await deps.execGit(['commit', '--no-verify', '-m', 'WIP: auto-commit uncommitted changes before rebase'], worktreePath);
-      logToOutput(path.dirname(logFile), `\n[INFO] Worktree had uncommitted changes — auto-committed before rebasing onto ${deps.baseBranch}\n`);
-    }
-  } catch (guardErr) {
-    const guardMsg = guardErr instanceof Error ? guardErr.message : String(guardErr);
-    logToOutput(path.dirname(logFile), `\n[WARN] Could not auto-commit dirty worktree before rebase: ${guardMsg}\n`);
-  }
 
   deps.throwIfCancelled?.(taskId);
   const outcome = await rebaseResolvingConflicts(deps, {
