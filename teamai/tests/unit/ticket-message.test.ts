@@ -36,6 +36,19 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...actual, execFile: wrapped };
 });
 
+// phase-runners imports process-manager (node-pty); rebaseOntoLatestDefault never touches it.
+vi.mock('../../src/lib/process-manager', () => ({
+  processManager: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
+  containerSessionOpts: (projectRoot: string) => ({ projectRoot, permissionMode: 'bypassPermissions' as const }),
+}));
+vi.mock('../../src/lib/container-manager', () => ({
+  readContainerConfig: vi.fn(() => ({ enabled: false, explicit: false })),
+  readContainerRemoteUser: vi.fn(() => 'node'),
+  containerManager: { ensureContainer: vi.fn(), getRunningContainer: vi.fn(async () => null) },
+  hostToContainerPath: vi.fn((p: string) => p),
+  checkDockerAvailable: vi.fn(async () => true),
+}));
+
 import {
   buildTrailerBlock,
   buildTicketMessageForPipeline,
@@ -44,6 +57,7 @@ import {
   squashWithMessage,
   hasCommitsBeyondBase,
 } from '../../src/lib/orchestrator/artifact-commit';
+import { rebaseOntoLatestDefault } from '../../src/lib/orchestrator/phase-runners';
 
 // ── Helpers ──
 
@@ -519,5 +533,48 @@ describe('hasCommitsBeyondBase', { timeout: 20_000 }, () => {
 
   it('fails open (returns true) when merge-base/rev-parse cannot be resolved (e.g. an unrelated base branch)', async () => {
     expect(await hasCommitsBeyondBase(worktreePath, 'no-such-branch', noopDeps)).toBe(true);
+  });
+
+  it('AC6: returns true for an uncommitted modified tracked file with no commits beyond the base', async () => {
+    writeFileSync(join(worktreePath, 'base.txt'), 'modified\n');
+    expect(await hasCommitsBeyondBase(worktreePath, 'master', noopDeps)).toBe(true);
+  });
+
+  it('AC7: returns true for a staged-only change with no commits beyond the base', async () => {
+    writeFileSync(join(worktreePath, 'staged.txt'), 'staged\n');
+    git(['add', 'staged.txt'], worktreePath);
+    expect(await hasCommitsBeyondBase(worktreePath, 'master', noopDeps)).toBe(true);
+  });
+
+  it('AC8: ignores changes under .teamai/', async () => {
+    mkdirSync(join(worktreePath, '.teamai', 'slug'), { recursive: true });
+    writeFileSync(join(worktreePath, '.teamai', 'slug', 'spec.md'), 'spec\n');
+    expect(await hasCommitsBeyondBase(worktreePath, 'master', noopDeps)).toBe(false);
+  });
+
+  it('AC9: rebaseOntoLatestDefault WIP-commits uncommitted work on a non-advanced base, so the branch is not empty', async () => {
+    writeFileSync(join(worktreePath, 'wip.txt'), 'uncommitted work\n');
+    const logDir = join(tmpdir(), `teamai-hcb-log-${randomUUID().slice(0, 8)}`);
+    mkdirSync(logDir, { recursive: true });
+    try {
+      const run = (args: string[], cwd: string) => { git(args, cwd); return Promise.resolve(); };
+      const deps = {
+        projectRoot: worktreePath,
+        execGit: (args: string[], cwd: string) => run(args, cwd),
+        execGitCapture: (args: string[], cwd: string) => Promise.resolve(git(args, cwd)),
+        gitPush: vi.fn(),
+        sessionOpts: vi.fn(),
+        waitForCompletion: vi.fn(),
+        baseBranch: 'master',
+      };
+      const ok = await rebaseOntoLatestDefault(worktreePath, 'task-id', 'feat/test', join(logDir, 'output.log'), deps as never);
+      expect(ok).toBe(true);
+      expect(deps.gitPush).not.toHaveBeenCalled();
+      const subjects = git(['log', 'origin/master..HEAD', '--format=%s'], worktreePath).trim().split('\n');
+      expect(subjects).toEqual(['WIP: auto-commit uncommitted changes before rebase']);
+      expect(await hasCommitsBeyondBase(worktreePath, 'master', noopDeps)).toBe(true);
+    } finally {
+      try { rmSync(logDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
   });
 });

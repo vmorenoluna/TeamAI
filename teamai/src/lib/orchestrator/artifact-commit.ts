@@ -253,6 +253,11 @@ export function buildTicketMessageForPipeline(
  * createPullRequest correctly, but confusingly, rejects with "No commits
  * between <base> and <branch>").
  *
+ * Uncommitted changes count as changes: a worktree whose work is only staged,
+ * modified or untracked (outside `.teamai/`) is not empty even when HEAD still
+ * equals the merge-base, so it is never read as "nothing to merge". The dirty
+ * check runs before the merge-base comparison.
+ *
  * Fails open (returns true) on any git error, or if either `rev-parse` or
  * `merge-base` comes back blank — a real git success never returns an empty
  * SHA, so a blank result means the caller couldn't actually resolve one
@@ -273,6 +278,8 @@ export async function hasCommitsBeyondBase(
     ? { cwd: worktreePath, env: { ...process.env, ...gitEnv } }
     : { cwd: worktreePath };
   try {
+    const dirty = (await runGit(['status', '--porcelain', '--', '.', ':!.teamai'], gitOpts)).trim();
+    if (dirty) return true;
     const mergeBase = (await runGit(['merge-base', 'HEAD', `origin/${baseBranch}`], gitOpts)).trim();
     const head = (await runGit(['rev-parse', 'HEAD'], gitOpts)).trim();
     if (!mergeBase || !head) return true;
