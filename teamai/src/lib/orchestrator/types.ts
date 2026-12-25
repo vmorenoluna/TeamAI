@@ -15,6 +15,8 @@ export type MergeStrategy = 'local-merge' | 'pull-request';
 
 export interface TaskPipeline {
   taskId: string;
+  /** Set by cancelPipeline: the pipeline was cancelled and its in-flight run must stop at the next safe point. */
+  cancelled?: boolean;
   /** Short human-readable task title (task.title) — used for PR titles. */
   title: string;
   description: string;

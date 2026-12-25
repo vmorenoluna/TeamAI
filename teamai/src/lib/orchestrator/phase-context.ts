@@ -40,6 +40,9 @@ export interface PhaseContext {
   /** Start a pipeline run without awaiting it, with the same lifecycle as runTask (active-task registration, failure handling, lock release). */
   startRun: (pipeline: TaskPipeline) => void;
 
+  /** Throws PipelineCancelledError if the task's pipeline was cancelled. Optional only until the orchestrator supplies it in _buildPhaseContext; callers use `ctx.throwIfCancelled?.(taskId)`. */
+  throwIfCancelled?(taskId: string): void;
+
   // ── Session management ──
   sessionOpts: (role: AgentSession['role'], cwd: string, taskId: string, logFile?: string) => SessionOptsResult;
   waitForCompletion: (sessionId: string) => Promise<void>;

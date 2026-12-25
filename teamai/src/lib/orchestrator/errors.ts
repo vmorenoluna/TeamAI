@@ -141,3 +141,22 @@ export class SessionKilledError extends OrchestratorError {
     this.name = 'SessionKilledError';
   }
 }
+
+/** Thrown inside a running phase when its pipeline was cancelled (moved or stopped) so the run unwinds at a safe point. */
+export class PipelineCancelledError extends OrchestratorError {
+  constructor(taskId: string) {
+    super(`Pipeline for task ${taskId} was cancelled`, 'PIPELINE_CANCELLED');
+    this.name = 'PipelineCancelledError';
+  }
+}
+
+/** Thrown when a cancelled run did not settle in time, so the worktree must not be removed yet. */
+export class PipelineCancelTimeoutError extends OrchestratorError {
+  constructor(taskId: string) {
+    super(
+      `The previous run of task ${taskId} is still finishing a git or sensor step. Wait a moment and retry the action.`,
+      'CANCEL_SETTLE_TIMEOUT',
+    );
+    this.name = 'PipelineCancelTimeoutError';
+  }
+}
