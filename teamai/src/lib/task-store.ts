@@ -6,7 +6,7 @@ export function isRetryableError(err: unknown): boolean {
     && ((err as { code: string }).code === 'EPERM' || (err as { code: string }).code === 'EBUSY');
 }
 import { readdir, stat } from 'fs/promises';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import { isMissing, readTextIfExists } from './fs-async';
 import { slugify } from './utils';
 import { warn as logWarn } from './logger';
@@ -429,13 +429,17 @@ export class TaskStore {
     return freshDir ? this._readTaskAtAsync(freshDir) : null;
   }
 
+  private _dirNotFoundMessage(id: string, indexed: number): string {
+    return `Task directory not found for id ${id} (searched ${resolve(this.specsDir)}; ${indexed} task(s) indexed)`;
+  }
+
   async getDirByIdAsync(id: string): Promise<string> {
     const dir = this._dirIndex ? (await this._ensureIndexAsync()).get(id) : undefined;
     if (dir && (await this._readTaskAtAsync(dir))?.id === id) return dir;
     this._invalidateIndex();
     const freshDir = (await this._ensureIndexAsync()).get(id);
     if (freshDir) return freshDir;
-    throw new Error(`Task directory not found for id ${id}`);
+    throw new Error(this._dirNotFoundMessage(id, (await this._ensureIndexAsync()).size));
   }
 
   getDirById(id: string): string {
@@ -446,7 +450,7 @@ export class TaskStore {
     this._invalidateIndex();
     const freshDir = this._ensureIndex().get(id);
     if (freshDir) return freshDir;
-    throw new Error(`Task directory not found for id ${id}`);
+    throw new Error(this._dirNotFoundMessage(id, this._ensureIndex().size));
   }
 
   /**

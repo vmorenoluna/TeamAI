@@ -7,7 +7,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { writeFileSync, mkdirSync } from 'fs';
-import { join } from 'path';
+import { join, resolve } from 'path';
 
 const { readFileFailures } = vi.hoisted(() => ({
   readFileFailures: new Map<string, string>(),
@@ -114,6 +114,20 @@ describe('TaskStore async parity (AC1)', () => {
     expect(await store.getByIdAsync('nope')).toBeNull();
     await expect(store.getDirByIdAsync('nope')).rejects.toThrow('Task directory not found for id nope');
     await expect(store.getEventsAsync('nope')).rejects.toThrow('Task directory not found for id nope');
+  });
+
+  it('getDirByIdAsync not-found message includes searched path and count (2 tasks)', async () => {
+    store.create('alpha-id', 'Alpha', 'a');
+    store.create('beta-id', 'Beta', 'b');
+    await expect(store.getDirByIdAsync('missing')).rejects.toThrow(
+      new Error(`Task directory not found for id missing (searched ${resolve(join(root, '.teamai'))}; 2 task(s) indexed)`),
+    );
+  });
+
+  it('getDirByIdAsync not-found message reports 0 indexed for an empty store', async () => {
+    await expect(store.getDirByIdAsync('missing')).rejects.toThrow(
+      new Error(`Task directory not found for id missing (searched ${resolve(join(root, '.teamai'))}; 0 task(s) indexed)`),
+    );
   });
 
   it('rejects on a malformed events.jsonl line', async () => {
