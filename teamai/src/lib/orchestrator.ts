@@ -17,7 +17,7 @@ import { finalizeSupersededTickets } from './orchestrator/backlog-check';
 import { appendSessionTicket, synthesizeDoneTicket } from './history-session';
 import { gitPush } from './orchestrator/git-push';
 import { RateLimitError, waitForCompletion, handleRateLimit as handleRateLimitFn } from './orchestrator/rate-limit';
-import { TaskNotFoundError, TaskAlreadyRunningError, PhaseTransitionError, OrchestratorError, SessionKilledError, ContainerDockerMissingError, ContainerEngineUnsupportedError } from './orchestrator/errors';
+import { TaskNotFoundError, TaskAlreadyRunningError, PhaseTransitionError, OrchestratorError, SessionKilledError, PipelineCancelledError, PipelineCancelTimeoutError, ContainerDockerMissingError, ContainerEngineUnsupportedError } from './orchestrator/errors';
 import { NO_RESUME_PHASES } from '@/constants/phases';
 import { runImplement, _recoverStBranchCommits } from './orchestrator/implement';
 import { runQaReview } from './orchestrator/qa-review';
@@ -31,11 +31,16 @@ import type { TaskPipeline, MergeStrategy, QaReport } from './orchestrator/types
 import { ORCHESTRATOR_FAIL_TYPE } from './orchestrator/types';
 import type { FeedbackTarget } from './orchestrator/feedback-target';
 
+/** How long a takeover (move / run / approve / reject) waits for a cancelled run to reach a safe point. */
+export const CANCEL_SETTLE_TIMEOUT_MS = 5 * 60_000;
+
 export class Orchestrator {
   private pipelines: Map<string, TaskPipeline> = new Map();
   private activeTasks: Set<string> = new Set();
   private taskStore: TaskStore;
   private _ctx: PhaseContext;
+  /** In-flight executePhase promises per task, keyed by the pipeline object that started them. */
+  private _runs: Map<string, Map<TaskPipeline, Set<Promise<void>>>> = new Map();
 
   constructor(private projectRoot: string) {
     this.taskStore = new TaskStore(projectRoot);
@@ -62,14 +67,25 @@ export class Orchestrator {
       pipelines: this.pipelines,
       activeTasks: this.activeTasks,
 
-      persistAndEmitPhase: (pipeline) => persistAndEmitPhase(pipeline, taskStore, projectRoot),
+      persistAndEmitPhase: (pipeline) => {
+        if (this._skipIfCancelled(pipeline, 'phase persist')) return;
+        persistAndEmitPhase(pipeline, taskStore, projectRoot);
+      },
       advancePhase: (pipeline, phase, eventExtra) => this.advancePhase(pipeline, phase, eventExtra),
-      savePipelineState: (pipeline) => savePipelineState(pipeline),
+      savePipelineState: (pipeline) => {
+        if (this._skipIfCancelled(pipeline, 'pipeline state save')) return;
+        savePipelineState(pipeline);
+      },
+      throwIfCancelled: (taskId) => this._throwIfCancelled(taskId),
       executePhase: (pipeline) => this.executePhase(pipeline),
       handleRateLimit: (pipeline, resetsAt) => this.handleRateLimit(pipeline, resetsAt),
       startRun: (pipeline) => this._startRunDetached(pipeline),
 
-      sessionOpts: (role, cwd, taskId, logFile) => buildSessionOpts(projectRoot, role, cwd, taskId, logFile, this._specDirOrUndefined(taskId)),
+      sessionOpts: (role, cwd, taskId, logFile) => {
+        // A cancelled run must never spawn a session (the kill in cancelPipeline would be undone).
+        this._throwIfCancelled(taskId);
+        return buildSessionOpts(projectRoot, role, cwd, taskId, logFile, this._specDirOrUndefined(taskId));
+      },
       waitForCompletion: (sessionId) => waitForCompletion(sessionId, { parseSessionLimitReset }),
 
       execGit: (args, hostCwd) => this._execGit(args, hostCwd),
@@ -110,7 +126,7 @@ export class Orchestrator {
         pipeline.persistedCriterionFailCounts,
         pipeline.persistedAdditionalIssueCounts,
       ),
-      writeCompletionSummary: (pipeline, reason, detail) => writeCompletionSummary(
+      writeCompletionSummary: (pipeline, reason, detail) => this._skipIfCancelled(pipeline, 'completion summary') ? undefined : writeCompletionSummary(
         pipeline.specPath,
         pipeline.taskId,
         taskStore,
@@ -168,8 +184,63 @@ export class Orchestrator {
     if (pipeline?.pendingTimer) {
       clearTimeout(pipeline.pendingTimer);
     }
+    // Mark before deleting: the in-flight run keeps its own reference and
+    // must stop writing task state / spawning sessions from here on.
+    if (pipeline) pipeline.cancelled = true;
     this.pipelines.delete(taskId);
     this.activeTasks.delete(taskId);
+  }
+
+  /** True when the pipeline was cancelled; logs one line saying what was skipped. */
+  private _skipIfCancelled(pipeline: TaskPipeline, what: string): boolean {
+    if (!pipeline.cancelled) return false;
+    try { logToOutput(pipeline.specPath, `[CANCEL] Skipped ${what} from the cancelled run\n`); } catch { /* best-effort */ }
+    return true;
+  }
+
+  /** Unsettled executePhase promises of cancelled pipelines of this task. */
+  private _cancelledRuns(taskId: string): Promise<void>[] {
+    const out: Promise<void>[] = [];
+    for (const [pipeline, runs] of this._runs.get(taskId) ?? []) {
+      if (pipeline.cancelled) out.push(...runs);
+    }
+    return out;
+  }
+
+  /** Synchronous: whether a cancelled run of this task is still unwinding. */
+  private hasUnsettledCancelledRun(taskId: string): boolean {
+    return this._cancelledRuns(taskId).length > 0;
+  }
+
+  private _throwIfCancelled(taskId: string): void {
+    if (this.hasUnsettledCancelledRun(taskId)) throw new PipelineCancelledError(taskId);
+  }
+
+  /**
+   * Wait until every cancelled run of the task has settled (run failures are
+   * never re-thrown), so a takeover cannot remove a worktree under a running
+   * git sequence. Rejects with PipelineCancelTimeoutError after timeoutMs.
+   * Never await this from inside the run it waits for (self-deadlock).
+   */
+  async awaitCancelledRun(taskId: string, timeoutMs: number = CANCEL_SETTLE_TIMEOUT_MS): Promise<void> {
+    if (!this.hasUnsettledCancelledRun(taskId)) return;
+    for (const pipeline of this._runs.get(taskId)?.keys() ?? []) {
+      if (!pipeline.cancelled) continue;
+      try { logToOutput(pipeline.specPath, '[CANCEL] Waiting for the cancelled run to reach a safe point before continuing\n'); } catch { /* best-effort */ }
+      break;
+    }
+    const settle = (async () => {
+      while (this.hasUnsettledCancelledRun(taskId)) await Promise.allSettled(this._cancelledRuns(taskId));
+    })();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new PipelineCancelTimeoutError(taskId)), timeoutMs);
+    });
+    try {
+      await Promise.race([settle, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   // Move a task to a target phase, smart-detecting which earlier phase to start from
@@ -177,6 +248,9 @@ export class Orchestrator {
   async moveTaskToPhase(taskId: string, targetPhase: string): Promise<void> {
     // Cancel any currently running pipeline for this task before starting a new one
     this.cancelPipeline(taskId);
+    // Let the cancelled run reach a safe point before anything below removes
+    // the worktree or clears artifacts. Timeout rejects; nothing else is done.
+    if (this.hasUnsettledCancelledRun(taskId)) await this.awaitCancelledRun(taskId);
 
     const task = this.taskStore.getById(taskId);
     if (!task) throw new TaskNotFoundError(taskId);
@@ -381,6 +455,12 @@ export class Orchestrator {
       throw new TaskAlreadyRunningError(taskId);
     }
     this.cancelPipeline(taskId);
+    // Fast path stays synchronous: with nothing unsettled there is no added await,
+    // so (container mode off) pipelines.get(taskId) is set before the first await.
+    if (this.hasUnsettledCancelledRun(taskId)) {
+      await this.awaitCancelledRun(taskId);
+      if (this.activeTasks.has(taskId)) throw new TaskAlreadyRunningError(taskId);
+    }
     this.activeTasks.add(taskId);
 
     const config = this.getPipelineConfig();
@@ -506,6 +586,7 @@ export class Orchestrator {
   }
 
   async approveTask(taskId: string, strategy: MergeStrategy): Promise<void> {
+    if (this.hasUnsettledCancelledRun(taskId)) await this.awaitCancelledRun(taskId);
     if (this.activeTasks.has(taskId)) throw new TaskAlreadyRunningError(taskId);
     // The approved phase runs through the shared run lifecycle: registered as
     // active, failure → `failed` with a summary (then re-thrown), lock released.
@@ -521,6 +602,7 @@ export class Orchestrator {
   async rejectTask(taskId: string, feedback: string, target: FeedbackTarget, subtaskIds?: number[]): Promise<void> {
     // Same guard as runTask: the rework run is registered as active, so a run
     // still unwinding for this task must not be started over.
+    if (this.hasUnsettledCancelledRun(taskId)) await this.awaitCancelledRun(taskId);
     if (this.activeTasks.has(taskId)) throw new TaskAlreadyRunningError(taskId);
     await rejectTaskFn(taskId, feedback, target, subtaskIds, this._ctx);
   }
@@ -538,6 +620,9 @@ export class Orchestrator {
    */
   private _handleRunFailure(pipeline: TaskPipeline, e: unknown): 'superseded' | 'rate-limited' | 'failed' {
     const taskId = pipeline.taskId;
+    // A cancelled run is superseded whatever it threw: the user's takeover owns
+    // the task's phase. Checked before the rate-limit and failure branches.
+    if (pipeline.cancelled) return 'superseded';
     // Identity check, not membership: moveTaskToPhase/runTask both call
     // cancelPipeline (which deletes the old pipeline) then register a
     // FRESH pipeline for the same taskId before this one's in-flight
@@ -603,7 +688,28 @@ export class Orchestrator {
     }
   }
 
-  private async executePhase(pipeline: TaskPipeline): Promise<void> {
+  /** Tracks every executePhase call (nested included) so takeovers can await a cancelled run. */
+  private executePhase(pipeline: TaskPipeline): Promise<void> {
+    const taskId = pipeline.taskId;
+    const p = this._executePhaseImpl(pipeline);
+    let byPipeline = this._runs.get(taskId);
+    if (!byPipeline) { byPipeline = new Map(); this._runs.set(taskId, byPipeline); }
+    let set = byPipeline.get(pipeline);
+    if (!set) { set = new Set(); byPipeline.set(pipeline, set); }
+    set.add(p);
+    const done = () => {
+      const m = this._runs.get(taskId);
+      const s = m?.get(pipeline);
+      if (!m || !s) return;
+      s.delete(p);
+      if (s.size === 0) m.delete(pipeline);
+      if (m.size === 0) this._runs.delete(taskId);
+    };
+    p.then(done, done);
+    return p;
+  }
+
+  private async _executePhaseImpl(pipeline: TaskPipeline): Promise<void> {
     // Cooperative pause/cancellation check: cancelPipeline deletes the
     // pipeline from this.pipelines, and a restart/move creates a fresh
     // pipeline object for the same taskId. If our pipeline reference is
@@ -801,7 +907,10 @@ export class Orchestrator {
 
   private _restorePipelineState(_taskId: string, specPath: string): Partial<TaskPipeline> | null { return restorePipelineState(_taskId, specPath); }
 
-  private advancePhase(pipeline: TaskPipeline, phase: PipelinePhase, eventExtra?: Record<string, unknown>): void { pipelineAdvancePhase(pipeline, phase, this.taskStore, this.projectRoot, eventExtra); }
+  private advancePhase(pipeline: TaskPipeline, phase: PipelinePhase, eventExtra?: Record<string, unknown>): void {
+    if (this._skipIfCancelled(pipeline, `advance to ${phase}`)) return;
+    pipelineAdvancePhase(pipeline, phase, this.taskStore, this.projectRoot, eventExtra);
+  }
 
   private _execGit(args: string[], hostCwd: string): Promise<void> { return execGit(args, hostCwd, this.projectRoot); }
   private _execGitCapture(args: string[], hostCwd: string): Promise<string> { return execGitCapture(args, hostCwd, this.projectRoot); }
@@ -1143,6 +1252,8 @@ export class Orchestrator {
       await this.executePhase(pipeline);
       return false;
     } catch (e) {
+      // A cancelled run never moves the task (the takeover owns its phase).
+      if (pipeline.cancelled) return false;
       if (e instanceof RateLimitError) {
         this.handleRateLimit(pipeline, e.resetsAt);
         return true;
@@ -1189,7 +1300,7 @@ export class Orchestrator {
     // wakeup (chained wakeup — background job still running), _scheduleWakeup
     // re-acquired the lock and its timer owns cleanup; deleting here would
     // orphan that timer ("pipeline was replaced" on fire) and hang the task.
-    if (!wasRateLimited && !pipeline.wakeupUntil) {
+    if (!wasRateLimited && !pipeline.wakeupUntil && this.pipelines.get(pipeline.taskId) === pipeline) {
       this.pipelines.delete(pipeline.taskId);
       this.activeTasks.delete(pipeline.taskId);
     }
@@ -1197,6 +1308,8 @@ export class Orchestrator {
 
   /** Schedule a wakeup timer (ADR 002). Follows the handleRateLimit setTimeout pattern. */
   private _scheduleWakeup(pipeline: TaskPipeline): void {
+    // A cancelled run must not arm a timer, write wakeupUntil or re-take the maps.
+    if (this._skipIfCancelled(pipeline, 'wakeup scheduling')) return;
     const wakeupAt = new Date(pipeline.wakeupUntil!).getTime();
     let waitMs = Math.max(wakeupAt - Date.now(), 0);
     // Minimum 5-minute delay for overly-past timestamps (prevents tight loops)

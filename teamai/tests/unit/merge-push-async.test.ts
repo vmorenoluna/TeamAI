@@ -65,14 +65,14 @@ describe('merge/PR preparation is async', () => {
     mockExecFileSync.mockReturnValue('0');
   });
 
-  it('squashWithMessage lets the event loop run while `git reset --soft` is pending', async () => {
+  it('squashWithMessage lets the event loop run while `git commit-tree` is pending', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'teamai-squash-'));
     try {
       h.handler = async (_file, args) => {
         if (args[0] === 'status') return '';
         if (args[0] === 'merge-base') return 'aaa';
-        if (args[0] === 'rev-parse') return 'bbb';
-        if (args[0] === 'reset') await new Promise(r => setTimeout(r, 50));
+        if (args[0] === 'rev-parse') return args[1] === 'HEAD^{tree}' ? 'ttt' : 'bbb';
+        if (args[0] === 'commit-tree') await new Promise(r => setTimeout(r, 50));
         return '';
       };
       let settled = false;

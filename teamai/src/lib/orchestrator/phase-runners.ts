@@ -33,6 +33,8 @@ export interface RebaseDeps {
   sessionOpts: SessionOptsFn;
   waitForCompletion: (sessionId: string) => Promise<void>;
   gitPush: (pushArgs: string[], logFile: string) => Promise<void>;
+  /** Safe-point checkpoint: throws PipelineCancelledError once the task's run was cancelled. */
+  throwIfCancelled?: (taskId: string) => void;
 }
 
 export type RebaseOutcome = 'clean' | 'resolved' | 'failed';
@@ -213,6 +215,7 @@ export async function rebaseOntoLatestDefault(
   // before the push keeps the lease check honest instead of comparing
   // against a possibly-stale cached ref.
   const pushRebased = async (): Promise<boolean> => {
+    deps.throwIfCancelled?.(taskId);
     try {
       await deps.gitPush(['fetch', 'origin', branch], logFile);
     } catch { /* best-effort — the lease check below still runs */ }
@@ -252,6 +255,7 @@ export async function rebaseOntoLatestDefault(
     logToOutput(path.dirname(logFile), `\n[WARN] Could not auto-commit dirty worktree before rebase: ${guardMsg}\n`);
   }
 
+  deps.throwIfCancelled?.(taskId);
   const outcome = await rebaseResolvingConflicts(deps, {
     worktreePath, taskId, projectRoot: deps.projectRoot, targetRef: `origin/${deps.baseBranch}`, targetLabel: deps.baseBranch, logDir: path.dirname(logFile),
   });
@@ -274,6 +278,7 @@ interface BasePhaseDeps {
   sessionOpts: SessionOptsFn;
   waitForCompletion: (sessionId: string) => Promise<void>;
   advancePhase: (pipeline: TaskPipeline, phase: PipelinePhase, eventExtra?: Record<string, unknown>) => void;
+  throwIfCancelled?: (taskId: string) => void;
 }
 
 /** Shared callbacks for spec and plan — phases that cascade to the next phase. */
@@ -815,7 +820,7 @@ export async function runMergePhase(
   const baseBranch = await resolveBaseBranch(deps.projectRoot);
   const rebaseOk = await rebaseOntoLatestDefault(
     pipeline.worktreePath, pipeline.taskId, pipeline.branch, logFile,
-    { projectRoot: deps.projectRoot, execGit: deps.execGit, execGitCapture: deps.execGitCapture, gitPush: deps.gitPush, sessionOpts: deps.sessionOpts, waitForCompletion: deps.waitForCompletion, baseBranch },
+    { projectRoot: deps.projectRoot, execGit: deps.execGit, execGitCapture: deps.execGitCapture, gitPush: deps.gitPush, sessionOpts: deps.sessionOpts, waitForCompletion: deps.waitForCompletion, throwIfCancelled: deps.throwIfCancelled, baseBranch },
   );
   if (!rebaseOk) {
     throw new PipelineConfigError(
@@ -864,6 +869,7 @@ export async function runMergePhase(
   // recordHistoryInGit is off or the worktree has nothing to commit.
   const ticketMessage = deps.buildTicketMessage(pipeline);
   if (ticketMessage) {
+    deps.throwIfCancelled?.(pipeline.taskId);
     const squashed = await squashWithMessage(pipeline.worktreePath, ticketMessage.message, baseBranch, pipeline.specPath, {
       restoreWorktreeGitFileToHostPaths: (h) => restoreWorktreeGitFileToHostPaths(h, deps.projectRoot),
       worktreeGitEnv: (h, c) => worktreeGitEnv(h, deps.projectRoot, c),
@@ -875,6 +881,7 @@ export async function runMergePhase(
 
   const pipelineConfig = deps.getPipelineConfig();
   if (pipelineConfig.sensors?.pre_merge?.length) {
+    deps.throwIfCancelled?.(pipeline.taskId);
     const planPath = path.join(pipeline.specPath, 'plan.json');
     let allFiles: string[] = [];
     if (existsSync(planPath)) {
@@ -902,6 +909,7 @@ export async function runMergePhase(
   // retry. Everything here is deterministic orchestrator code.
   const maxLandAttempts = 3;
   for (let attempt = 1; ; attempt++) {
+    deps.throwIfCancelled?.(pipeline.taskId);
     try {
       logToOutput(pipeline.specPath, `[MERGE] Fast-forwarding ${baseBranch} to ${pipeline.branch}\n`);
       await deps.execGit(['merge', '--ff-only', pipeline.branch], deps.projectRoot);
@@ -919,7 +927,7 @@ export async function runMergePhase(
         `[MERGE] ${baseBranch} is not an ancestor of ${pipeline.branch} (attempt ${attempt}/${maxLandAttempts}) — rebasing again\n`);
       const reRebased = await rebaseOntoLatestDefault(
         pipeline.worktreePath, pipeline.taskId, pipeline.branch, logFile,
-        { projectRoot: deps.projectRoot, execGit: deps.execGit, execGitCapture: deps.execGitCapture, gitPush: deps.gitPush, sessionOpts: deps.sessionOpts, waitForCompletion: deps.waitForCompletion, baseBranch },
+        { projectRoot: deps.projectRoot, execGit: deps.execGit, execGitCapture: deps.execGitCapture, gitPush: deps.gitPush, sessionOpts: deps.sessionOpts, waitForCompletion: deps.waitForCompletion, throwIfCancelled: deps.throwIfCancelled, baseBranch },
       );
       if (!reRebased) {
         throw new PipelineConfigError(
@@ -974,7 +982,7 @@ export async function runCreatePRPhase(
   const baseBranch = await resolveBaseBranch(deps.projectRoot);
   const rebaseOk = await rebaseOntoLatestDefault(
     pipeline.worktreePath, pipeline.taskId, pipeline.branch, logFile,
-    { projectRoot: deps.projectRoot, execGit: deps.execGit, execGitCapture: deps.execGitCapture, gitPush: deps.gitPush, sessionOpts: deps.sessionOpts, waitForCompletion: deps.waitForCompletion, baseBranch },
+    { projectRoot: deps.projectRoot, execGit: deps.execGit, execGitCapture: deps.execGitCapture, gitPush: deps.gitPush, sessionOpts: deps.sessionOpts, waitForCompletion: deps.waitForCompletion, throwIfCancelled: deps.throwIfCancelled, baseBranch },
   );
   if (rebaseOk) {
     logToOutput(pipeline.specPath, '\n[INFO] PR will be conflict-free\n');
@@ -1020,6 +1028,7 @@ export async function runCreatePRPhase(
   // recordHistoryInGit is off or the worktree has nothing to commit.
   const ticketMessage = deps.buildTicketMessage(pipeline);
   if (ticketMessage) {
+    deps.throwIfCancelled?.(pipeline.taskId);
     const squashed = await squashWithMessage(pipeline.worktreePath, ticketMessage.message, baseBranch, pipeline.specPath, {
       restoreWorktreeGitFileToHostPaths: (h) => restoreWorktreeGitFileToHostPaths(h, deps.projectRoot),
       worktreeGitEnv: (h, c) => worktreeGitEnv(h, deps.projectRoot, c),
@@ -1028,6 +1037,7 @@ export async function runCreatePRPhase(
       ? '[PR] Feature branch squashed to a single trailer-bearing commit\n'
       : '[PR] Squash skipped (nothing to collapse or a git error) — proceeding with the branch as-is\n');
   }
+  deps.throwIfCancelled?.(pipeline.taskId);
   await pushWithLockRetry(deps.gitPush, ['push', '-u', '--force', 'origin', pipeline.branch], logFile);
 
   const platform = await detectGitPlatform(deps.projectRoot);
@@ -1054,6 +1064,7 @@ export async function runCreatePRPhase(
     // starts. Retry the PR creation the same way the push was retried, so the
     // PR opens instead of surfacing the stale-lock error as a create-pr
     // failure.
+    deps.throwIfCancelled?.(pipeline.taskId);
     prUrl = await createPRViaCLI(platform, pipeline.branch, pipeline.title, body, deps.projectRoot, logFile);
     // Fallback: scan log for PR URL (handles unknown platforms where CLI returns null)
     if (!prUrl) {

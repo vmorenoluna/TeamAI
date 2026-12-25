@@ -29,7 +29,7 @@ import { runSensors, type SensorConfig } from '../sensors';
 import { readContainerConfig, readContainerRemoteUser, containerManager, hostToContainerPath } from '../container-manager';
 import { updateSessionMap, logToOutput, computePipelineConfig } from './helpers';
 import { RateLimitError } from './rate-limit';
-import { SessionKilledError, WorktreeError } from './errors';
+import { PipelineCancelledError, SessionKilledError, WorktreeError } from './errors';
 import type { AgentSession } from '../process-manager';
 import type { SessionOptsResult } from './types';
 
@@ -235,6 +235,8 @@ export async function driveReplay(deps: ReplayDeps, o: ReplayOptions): Promise<v
       sessionFailures = 0;
     } catch (err) {
       if (err instanceof RateLimitError) throw err;
+      // A cancelled run is not a merger failure: propagate (the outer catch aborts the replay).
+      if (err instanceof PipelineCancelledError) throw err;
       // A user stop kills the session without a reason; the stall detector kills with 'stalled'.
       if (err instanceof SessionKilledError && err.reason !== 'stalled') throw err;
       sessionFailures++;

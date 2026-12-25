@@ -112,6 +112,8 @@ export interface QaReviewDeps {
   // ── Wakeup (ADR 002, generalized beyond implement — see wakeup.ts) ──
   getPipelineConfig: () => { wakeupScanRetryDelayMs?: number; maxImplementRetries: number; backlogCheck?: boolean };
   scheduleWakeup: (pipeline: TaskPipeline) => void;
+  /** Safe-point checkpoint: throws PipelineCancelledError once the task's run was cancelled. */
+  throwIfCancelled?: (taskId: string) => void;
 }
 
 // ── Diverged-branch reconciliation ──────────────────────────────────────
@@ -168,6 +170,7 @@ async function reconcileDivergedBranch(
   // QA must verify the FINAL shape of the branch, so a reconcile that cannot complete is never turned into a
   // QA verdict: a merger that cannot run (MERGER_SESSION_FAILED), a rate limit or a stop propagates, and a
   // rebase that fails for a non-conflict reason fails the phase (Retry resumes it).
+  deps.throwIfCancelled?.(pipeline.taskId);
   const outcome = await rebaseResolvingConflicts(deps, {
     worktreePath: pipeline.worktreePath, taskId: pipeline.taskId, projectRoot: deps.projectRoot, targetRef, targetLabel: targetRef,
     logDir: pipeline.specPath, logPrefix: '[QA-PRECHECK] ',

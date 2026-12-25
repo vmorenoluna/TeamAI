@@ -172,6 +172,11 @@ export function handleRateLimit(
   resetsAt: number,
   deps: HandleRateLimitDeps,
 ): void {
+  // A cancelled run must not re-arm itself: no timer, no rateLimitedUntil, no map re-insertion.
+  if (pipeline.cancelled) {
+    try { logToOutput(pipeline.specPath, '[CANCEL] Skipped rate-limit pause from the cancelled run\n'); } catch { /* best-effort */ }
+    return;
+  }
   const resetsAtMs = resetsAt * 1000;
   const MAX_DELAY_MS = 2_147_483_647; // 32-bit signed int max
   const rawWaitMs = Math.max(resetsAtMs - Date.now(), 0);
@@ -229,7 +234,9 @@ export function handleRateLimit(
     try {
       await deps.executePhase(pipeline);
     } catch (e) {
-      if (e instanceof RateLimitError) {
+      if (pipeline.cancelled) {
+        // Superseded by a takeover: never move the task to failed.
+      } else if (e instanceof RateLimitError) {
         wasRateLimited = true;
         deps.handleRateLimit(pipeline, e.resetsAt);
       } else {
@@ -242,7 +249,7 @@ export function handleRateLimit(
         deps.advancePhase(pipeline, 'failed');
       }
     } finally {
-      if (!wasRateLimited) {
+      if (!wasRateLimited && deps.pipelines.get(pipeline.taskId) === pipeline) {
         deps.pipelines.delete(pipeline.taskId);
         deps.activeTasks.delete(pipeline.taskId);
       }
