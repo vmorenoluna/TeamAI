@@ -258,6 +258,11 @@ async function stopTask(params: { projectPath: string; taskId: string; operation
   const opId = runInBackground(
     { operationId, action: 'stop', taskId, projectRoot: projectPath, notify: 'always' },
     async () => {
+      // The cancelled run may still be inside a git sequence in the worktree:
+      // wait for it before touching anything. A timeout rejects this work, so
+      // the task stays paused in its phase.
+      await orchestrator.awaitCancelledRun(taskId);
+
       // Clean up artifacts: keep completed phase artifacts, remove in-progress ones.
       // Defect 8's reconciliation may retry cherry-picks after an infra hiccup
       // (reprovisioning the container), so this must settle before the task
@@ -323,8 +328,13 @@ async function restartCurrentPhase(params: { projectPath: string; taskId: string
     // now-mutated artifacts. Mirrors moveTaskToPhase, which always cancels
     // any in-flight pipeline before touching artifacts.
     orchestrator.cancelPipeline(taskId);
-    taskStore.clearArtifacts(taskId, 'qa');
-    opId = restart(() => orchestrator.runTask(taskId, task.description, 'qa-review'));
+    // The artifacts are cleared inside the background work, once the cancelled
+    // run has settled.
+    opId = restart(async () => {
+      await orchestrator.awaitCancelledRun(taskId);
+      taskStore.clearArtifacts(taskId, 'qa');
+      await orchestrator.runTask(taskId, task.description, 'qa-review');
+    });
   } else if (task.phase === 'implement') {
     // For implement: reset subtask completions in plan.json so the UI shows a fresh
     // slate. moveTaskToPhase clears QA artifacts but doesn't touch plan.json subtask
@@ -339,16 +349,19 @@ async function restartCurrentPhase(params: { projectPath: string; taskId: string
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
     const planPath = join(dir, 'plan.json');
-    if (existsSync(planPath)) {
-      try {
-        const plan = JSON.parse(readFileSync(planPath, 'utf-8'));
-        if (plan.subtasks) {
-          for (const s of plan.subtasks) s.completed = false;
-        }
-        writeFileSync(planPath, JSON.stringify(plan, null, 2));
-      } catch { /* best-effort */ }
-    }
-    opId = restart(() => orchestrator.runTask(taskId, task.description, 'implement'));
+    opId = restart(async () => {
+      await orchestrator.awaitCancelledRun(taskId);
+      if (existsSync(planPath)) {
+        try {
+          const plan = JSON.parse(readFileSync(planPath, 'utf-8'));
+          if (plan.subtasks) {
+            for (const s of plan.subtasks) s.completed = false;
+          }
+          writeFileSync(planPath, JSON.stringify(plan, null, 2));
+        } catch { /* best-effort */ }
+      }
+      await orchestrator.runTask(taskId, task.description, 'implement');
+    });
   } else {
     // spec / plan: moveTaskToPhase handles clearing stale artifacts
     // and setting the correct startPhase (e.g. spec redoes everything,

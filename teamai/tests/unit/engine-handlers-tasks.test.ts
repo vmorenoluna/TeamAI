@@ -13,6 +13,7 @@ const h = vi.hoisted(() => ({
   moveTaskToPhase: vi.fn(),
   clearPipelineStateFile: vi.fn(),
   cancelPipeline: vi.fn(),
+  awaitCancelledRun: vi.fn(),
   runTask: vi.fn(),
   resumeTask: vi.fn(),
   approveTask: vi.fn(),
@@ -36,6 +37,7 @@ vi.mock('@/lib/orchestrator', () => ({
     moveTaskToPhase: h.moveTaskToPhase,
     clearPipelineStateFile: h.clearPipelineStateFile,
     cancelPipeline: h.cancelPipeline,
+    awaitCancelledRun: h.awaitCancelledRun,
     runTask: h.runTask,
     resumeTask: h.resumeTask,
     approveTask: h.approveTask,
@@ -93,6 +95,7 @@ describe('engine task handlers', () => {
     h.runTask.mockResolvedValue(undefined);
     h.resumeTask.mockResolvedValue(undefined);
     h.cleanupTaskArtifacts.mockResolvedValue(undefined);
+    h.awaitCancelledRun.mockResolvedValue(undefined);
     h.approveTask.mockImplementation(never);
     h.markTaskDone.mockImplementation(never);
     h.execGitQueued.mockResolvedValue('');
@@ -273,6 +276,7 @@ describe('engine task handlers', () => {
       (processManager as unknown as EventEmitter).on('phase-change', e => phaseChanges.push(e));
       await call('stopTask', { taskId, operationId: 'op-s' });
       expect(new TaskStore(TEST_DIR).getById(taskId)).toMatchObject({ phase: 'implement', isPaused: true });
+      await flush();
       finish();
       await flush();
       expect(new TaskStore(TEST_DIR).getById(taskId)).toMatchObject({ phase: 'backlog', isPaused: false });
@@ -291,6 +295,7 @@ describe('engine task handlers', () => {
       const { taskId } = seedTask({ phase: 'qa-review' });
       expect((await call('restartCurrentPhase', { taskId })).success).toBe(true);
       expect(h.cancelPipeline).toHaveBeenCalledWith(taskId);
+      await flush();
       expect(h.runTask).toHaveBeenCalledWith(taskId, 'desc', 'qa-review');
     });
 
@@ -298,6 +303,7 @@ describe('engine task handlers', () => {
       const { taskId, taskDir } = seedTask({ phase: 'implement' });
       writeFileSync(join(taskDir, 'plan.json'), JSON.stringify({ subtasks: [{ id: 1, completed: true }, { id: 2, completed: true }] }));
       await call('restartCurrentPhase', { taskId });
+      await flush();
       const plan = JSON.parse(readFileSync(join(taskDir, 'plan.json'), 'utf-8'));
       expect(plan.subtasks.map((s: { completed: boolean }) => s.completed)).toEqual([false, false]);
       expect(h.runTask).toHaveBeenCalledWith(taskId, 'desc', 'implement');
