@@ -29,7 +29,7 @@ local files at merge/PR time — never as committed copies of the files themselv
 
 Just before pushing (in `runCreatePR`) or before the merge attempt (in `runMerge`), the
 orchestrator collapses the feature branch to a single commit
-(`git reset --soft <merge-base>` + `git commit`, so any messy per-subtask history is
+(a `git commit-tree` on the branch's tree with the merge-base as parent, then a single `git update-ref`, so any messy per-subtask history is
 gone) whose message carries a trailer block:
 
 ```
