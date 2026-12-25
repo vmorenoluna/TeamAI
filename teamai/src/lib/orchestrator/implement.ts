@@ -1364,8 +1364,8 @@ export async function autoCommitSubtaskChanges(
   // downstream: the scope check just below only diffs COMMITTED history
   // (preSessionHead..HEAD), so uncommitted edits would go unseen by its
   // unlisted-file detection (hold-and-arbitrate) and no-op detection; and squashWithMessage's
-  // `git reset --soft <merge-base>` only
-  // restages the tree of the previous commit, so anything never staged is
+  // commit-tree squash only
+  // captures HEAD's tree, so anything never staged is
   // silently dropped from the PR entirely — no error, no warning, the code
   // just never reaches the branch. Found on a real
   // task: subtask 1 implemented the fix

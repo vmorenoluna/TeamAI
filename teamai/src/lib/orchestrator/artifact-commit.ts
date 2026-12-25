@@ -290,8 +290,9 @@ export async function hasCommitsBeyondBase(
  * so the trailers survive any merge method (merge/rebase keep messages
  * verbatim; squash pre-fills from the sole commit).
  *
- * Sequence per plan §3b: `git reset --soft <merge-base>` then
- * `git commit -F <msg-file>`. The message file is written to the task's
+ * Sequence: `git commit-tree <tree> -p <merge-base> -F <msg-file>` then a
+ * compare-and-swap `git update-ref HEAD <new> <old-head>`, so the ref moves
+ * exactly once and never passes through the merge-base. The message file is written to the task's
  * specPath (host-side, outside the worktree) so it can never be staged by
  * the branch commit itself.
  *
@@ -315,14 +316,13 @@ export async function squashWithMessage(
     ? { cwd: worktreePath, env: { ...process.env, ...gitEnv } }
     : { cwd: worktreePath };
 
-  // Last-resort safety net: `git reset --soft` below only restages the tree
-  // of the commit it resets to — it does not touch the working directory, so
+  // Last-resort safety net: the squash commit is built from HEAD's tree, so
   // any change that was never staged/committed in the first place is left
-  // behind as an uncommitted diff, untouched by the squash commit that
-  // follows and therefore never pushed. runSubtaskSession's own commit guard
+  // behind as an uncommitted diff, untouched by the squash commit and
+  // therefore never pushed. runSubtaskSession's own commit guard
   // is meant to catch this per-subtask, but a dirty worktree can still reach
   // here through other paths (a merger-agent session, a manual edit) — check
-  // again immediately before the reset so nothing is ever silently dropped
+  // again immediately before the squash so nothing is ever silently dropped
   // at the one point in the pipeline that would otherwise do exactly that.
   try {
     const status = await runGit(['status', '--porcelain'], gitOpts);
@@ -355,35 +355,23 @@ export async function squashWithMessage(
   if (head === mergeBase) return false;
 
   // Write the message to the task dir (host-side, outside the worktree) —
-  // `git commit -F <file>` avoids Windows argv limits, and keeping the file
+  // `commit-tree -F <file>` avoids Windows argv limits, and keeping the file
   // out of the worktree means it can never be swept into the branch commit.
   const msgFile = path.join(specPath, 'commit-msg.txt');
   writeFileSync(msgFile, message, 'utf-8');
   try {
-    await runGit(['reset', '--soft', mergeBase], gitOpts);
-    // --allow-empty: a verification-only task's sole commit can legitimately
-    // have an empty tree (e.g. a deliberate `git commit --allow-empty` the
-    // coder made to carry evidence in its message — see implement.md's
-    // "empty (or absent) `files` array" guidance). Without this flag, `git
-    // commit` refuses ("nothing to commit") whenever the squashed result's
-    // tree matches mergeBase's — but by then the `reset --soft` above has
-    // ALREADY discarded that original commit, and the catch below can only
-    // log the failure, not undo it. That silently destroyed the very commit
-    // a verification-only task depends on to still open a PR instead of
-    // falling back to hasCommitsBeyondBase's done-directly path below.
-    await runGit(['commit', '--allow-empty', '-F', msgFile], gitOpts);
+    // Build the squash commit off to the side: `commit-tree` writes a commit
+    // object without moving any ref, and accepts a tree equal to its parent's
+    // (a verification-only branch's empty diff). Only the final `update-ref`
+    // moves HEAD, once, compare-and-swap against the old head — so a failure,
+    // a removed worktree or an interrupted process at any earlier point leaves
+    // the branch exactly where it was. No hooks run on this path.
+    const tree = (await runGit(['rev-parse', 'HEAD^{tree}'], gitOpts)).trim();
+    const squashCommit = (await runGit(['commit-tree', tree, '-p', mergeBase, '-F', msgFile], gitOpts)).trim();
+    await runGit(['update-ref', '-m', `teamai: squash onto ${mergeBase}`, 'HEAD', squashCommit, head], gitOpts);
     return true;
   } catch (err) {
-    warn('artifacts', `squashWithMessage failed in ${worktreePath}`, err);
-    // The reset above already moved HEAD back to the merge-base, leaving the
-    // branch's work staged but uncommitted — which every later step reads as
-    // "no commits beyond the base" (the PR then fails with "No commits
-    // between <base> and <branch>"). Put HEAD back where it was.
-    try {
-      await runGit(['reset', '--soft', head], gitOpts);
-    } catch (restoreErr) {
-      warn('artifacts', `squashWithMessage: could not restore HEAD ${head} in ${worktreePath}`, restoreErr);
-    }
+    warn('artifacts', `squashWithMessage failed in ${worktreePath} — branch left untouched`, err);
     return false;
   } finally {
     try { unlinkSync(msgFile); } catch { /* best-effort */ }

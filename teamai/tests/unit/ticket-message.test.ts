@@ -9,12 +9,32 @@
  *     trailer-bearing commit) — also exercised at the phase-runner level by
  *     the integration suites (create-pr-conflict, mark-task-done).
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync, readFileSync } from 'fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { execFileSync } from 'child_process';
+
+// Records every async git argv artifact-commit runs and can make chosen
+// subcommands fail. Everything else passes through to real git.
+const gitSpy = vi.hoisted(() => ({ calls: [] as string[][], failOn: null as string | null }));
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  const { promisify } = await import('util');
+  const realAsync = promisify(actual.execFile);
+  const wrapped = ((...a: unknown[]) => (actual.execFile as (...x: unknown[]) => unknown)(...a)) as unknown as typeof actual.execFile;
+  (wrapped as unknown as Record<symbol, unknown>)[promisify.custom] = (file: string, args: string[], opts: object) => {
+    if (file === 'git') {
+      gitSpy.calls.push(args);
+      if (gitSpy.failOn && args[0] === gitSpy.failOn) {
+        return Object.assign(Promise.reject(new Error(`${gitSpy.failOn} boom`)), { child: undefined });
+      }
+    }
+    return realAsync(file, args, opts);
+  };
+  return { ...actual, execFile: wrapped };
+});
 
 import {
   buildTrailerBlock,
@@ -269,13 +289,12 @@ describe('buildTicketMessageForPipeline', () => {
 // Regression coverage for a real production failure (a real
 // task): a coder session edited a file
 // and ended its turn without ever running `git add`/`git commit`. squashing
-// via `git reset --soft <merge-base>` only restages the tree of the commit
-// it resets to — it never touches the working directory — so that
+// builds the squash from HEAD's tree only — it never touches the working directory — so that
 // never-staged edit was left behind as a permanently uncommitted diff, and
 // the branch that got pushed for the PR contained none of it. The fix adds a
 // last-resort `git status --porcelain` check (mirroring the same auto-commit
 // pattern already used elsewhere in this codebase, e.g. integrateGroup's
-// pre-cherry-pick safety net) immediately before the reset, so a dirty
+// pre-cherry-pick safety net) immediately before the squash, so a dirty
 // worktree can never reach it.
 
 describe('squashWithMessage', { timeout: 20_000 }, () => {
@@ -350,11 +369,9 @@ describe('squashWithMessage', { timeout: 20_000 }, () => {
     // A verification-only subtask's marker commit per implement.md's
     // guidance — no code diff, but a real commit carrying evidence in its
     // message (e.g. "git commit --allow-empty -m '...' "). Without
-    // --allow-empty on the SQUASH's own commit step, `git reset --soft`
-    // would discard this commit and the follow-up `git commit` would then
-    // fail ("nothing to commit") -- too late to undo the reset, silently
-    // losing the only commit a verification-only task's PR/merge has to
-    // attach to.
+    // tolerance of an empty tree, the squash would lose the only commit a
+    // verification-only task's PR/merge has to attach to (commit-tree
+    // accepts a tree equal to its parent's).
     git(['commit', '--allow-empty', '-m', 'test: verified, no code changes'], worktreePath);
 
     const result = await squashWithMessage(worktreePath, 'feat: test squash\n\nTask-ID: t\n', 'master', specPath, noopDeps);
@@ -372,25 +389,69 @@ describe('squashWithMessage', { timeout: 20_000 }, () => {
     expect(git(['diff', 'master', 'HEAD'], worktreePath).trim()).toBe('');
   });
 
-  it('restores HEAD when the squash commit fails, so the branch is not left at the base with its work staged', async () => {
-    // Regression: a rejecting pre-commit hook made the post-reset `git commit`
-    // fail after `git reset --soft <merge-base>` had already moved HEAD. The
-    // work stayed staged on top of the base, so the branch looked empty and
-    // `gh pr create` failed with "No commits between <base> and <branch>".
+  function commitFeature() {
     writeFileSync(join(worktreePath, 'feature.txt'), 'feature work\n');
     git(['add', '.'], worktreePath);
     git(['commit', '-m', 'feature work'], worktreePath);
-    const headBefore = git(['rev-parse', 'HEAD'], worktreePath).trim();
+    writeFileSync(join(worktreePath, 'more.txt'), 'more\n');
+    git(['add', '.'], worktreePath);
+    git(['commit', '-m', 'more work'], worktreePath);
+  }
 
-    const hook = join(worktreePath, '.git', 'hooks', 'pre-commit');
-    writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  it('AC9: moves the ref once, atomically, with the pre-squash tree', async () => {
+    commitFeature();
+    const mergeBase = git(['rev-parse', 'master'], worktreePath).trim();
+    const treeBefore = git(['rev-parse', 'HEAD^{tree}'], worktreePath).trim();
+    const reflogBefore = git(['reflog', 'show', 'HEAD'], worktreePath).trim().split('\n').length;
+    const message = 'feat: test squash\n\nTask-ID: t\n';
+
+    const result = await squashWithMessage(worktreePath, message, 'master', specPath, noopDeps);
+
+    expect(result).toBe(true);
+    expect(git(['rev-list', '--count', 'master..HEAD'], worktreePath).trim()).toBe('1');
+    expect(git(['rev-parse', 'HEAD^'], worktreePath).trim()).toBe(mergeBase);
+    expect(git(['rev-parse', 'HEAD^{tree}'], worktreePath).trim()).toBe(treeBefore);
+    expect(git(['log', '-1', '--format=%B'], worktreePath).trim()).toBe(message.trim());
+    expect(git(['status', '--porcelain'], worktreePath).trim()).toBe('');
+    const reflog = git(['reflog', 'show', 'HEAD'], worktreePath).trim().split('\n');
+    expect(reflog.length).toBe(reflogBefore + 1);
+    expect(reflog[0]).toContain('teamai: squash');
+    expect(reflog.join('\n')).not.toContain('reset: moving to');
+  });
+
+  it('AC9: runs no reset or commit through the git runner', async () => {
+    commitFeature();
+    gitSpy.calls.length = 0;
+    await squashWithMessage(worktreePath, 'feat: x\n', 'master', specPath, noopDeps);
+    expect(gitSpy.calls.some(a => a[0] === 'commit-tree')).toBe(true);
+    expect(gitSpy.calls.some(a => a[0] === 'reset' || a[0] === 'commit')).toBe(false);
+  });
+
+  it('AC10: hooks do not run and cannot reject the squash', async () => {
+    commitFeature();
+    for (const name of ['pre-commit', 'commit-msg']) {
+      writeFileSync(join(worktreePath, '.git', 'hooks', name), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    }
 
     const result = await squashWithMessage(worktreePath, 'feat: test squash\n\nTask-ID: t\n', 'master', specPath, noopDeps);
 
-    expect(result).toBe(false);
-    expect(git(['rev-parse', 'HEAD'], worktreePath).trim()).toBe(headBefore);
+    expect(result).toBe(true);
     expect(git(['rev-list', '--count', 'master..HEAD'], worktreePath).trim()).toBe('1');
-    expect(git(['status', '--porcelain'], worktreePath).trim()).toBe('');
+    expect(git(['log', '-1', '--format=%B'], worktreePath).trim()).toBe('feat: test squash\n\nTask-ID: t');
+  });
+
+  it.each(['update-ref', 'commit-tree'])('AC11: leaves the ref untouched when %s fails', async (failing) => {
+    commitFeature();
+    const headBefore = git(['rev-parse', 'HEAD'], worktreePath).trim();
+    gitSpy.failOn = failing;
+    try {
+      const result = await squashWithMessage(worktreePath, 'feat: x\n', 'master', specPath, noopDeps);
+      expect(result).toBe(false);
+    } finally {
+      gitSpy.failOn = null;
+    }
+    expect(git(['rev-parse', 'HEAD'], worktreePath).trim()).toBe(headBefore);
+    expect(existsSync(join(specPath, 'commit-msg.txt'))).toBe(false);
   });
 });
 
