@@ -599,6 +599,95 @@ describe('rebaseOntoLatestDefault — skip no-op rebases', () => {
     expect(logContent).toContain('skipping rebase');
   });
 
+  describe('WIP auto-commit runs before the skip check', () => {
+    const WIP_ADD = ['add', '-A', '--', '.', ':!.teamai'];
+    const WIP_COMMIT = ['commit', '--no-verify', '-m', 'WIP: auto-commit uncommitted changes before rebase'];
+    const isWip = (c: any[]) => JSON.stringify(c[0]) === JSON.stringify(WIP_ADD) || JSON.stringify(c[0]) === JSON.stringify(WIP_COMMIT);
+    const isRealRebase = (c: any[]) => c[0]?.[0] === 'rebase' && c[0]?.[1] !== '--abort';
+
+    const makeDeps = (opts: {
+      revList: string; dirty?: boolean; resuming?: boolean;
+      execGit?: (args: string[]) => Promise<void>;
+    }) => {
+      const execGit = vi.fn(opts.execGit ?? (async () => undefined));
+      const gitPush = vi.fn();
+      const execGitCapture = vi.fn(async (args: string[]) => {
+        if (args[0] === 'rev-list') return opts.revList;
+        if (args[0] === 'status') return opts.dirty ? ' M src/a.ts\n' : '';
+        if (args[0] === 'rev-parse') return opts.resuming ? 'a'.repeat(40) : '';
+        if (args[0] === 'symbolic-ref') { if (opts.resuming) throw new Error('detached'); return 'refs/heads/feat/test'; }
+        return '';
+      });
+      return {
+        execGit, gitPush, execGitCapture,
+        deps: {
+          projectRoot: project.root, execGit, execGitCapture, gitPush,
+          sessionOpts: vi.fn(), waitForCompletion: vi.fn(), baseBranch: 'master',
+        },
+      };
+    };
+
+    const run = async (deps: any) => {
+      const logFile = join(project.taskDir, 'output.log');
+      const worktreePath = join(project.root, 'worktrees', 'test-task');
+      const result = await rebaseOntoLatestDefault(worktreePath, project.taskId, 'feat/test', logFile, deps);
+      return { result, log: existsSync(logFile) ? readFileSync(logFile, 'utf-8') : '' };
+    };
+
+    it('AC1: dirty worktree + count 0 → WIP commit, returns true, no rebase, no push', async () => {
+      const { deps, execGit, gitPush } = makeDeps({ revList: '0\n', dirty: true });
+      const { result, log } = await run(deps);
+      expect(result).toBe(true);
+      expect(execGit).toHaveBeenCalledWith(WIP_ADD, expect.any(String));
+      expect(execGit).toHaveBeenCalledWith(WIP_COMMIT, expect.any(String));
+      expect(execGit.mock.calls.filter(isRealRebase)).toHaveLength(0);
+      expect(gitPush).not.toHaveBeenCalled();
+      expect(log).toContain('auto-committed before rebasing');
+      expect(log).toContain('skipping rebase');
+    });
+
+    it('AC2: clean worktree + count 0 → no WIP commit, returns true', async () => {
+      const { deps, execGit } = makeDeps({ revList: '0\n' });
+      const { result, log } = await run(deps);
+      expect(result).toBe(true);
+      expect(execGit.mock.calls.filter(isWip)).toHaveLength(0);
+      expect(log).toContain('skipping rebase');
+    });
+
+    it('AC3: dirty worktree + count > 0 → one WIP commit before the rebase, pushed with --force-with-lease', async () => {
+      const { deps, execGit, gitPush } = makeDeps({ revList: '3\n', dirty: true });
+      const { result, log } = await run(deps);
+      expect(result).toBe(true);
+      const calls = execGit.mock.calls;
+      expect(calls.filter((c: any[]) => JSON.stringify(c[0]) === JSON.stringify(WIP_COMMIT))).toHaveLength(1);
+      const commitIdx = calls.findIndex((c: any[]) => JSON.stringify(c[0]) === JSON.stringify(WIP_COMMIT));
+      const rebaseIdx = calls.findIndex(isRealRebase);
+      expect(rebaseIdx).toBeGreaterThan(commitIdx);
+      expect(gitPush).toHaveBeenCalledWith(['push', '--force-with-lease', 'origin', 'feat/test'], expect.any(String));
+      expect(log).toContain('auto-committed before rebasing');
+    });
+
+    it('AC4: resuming an in-progress rebase with a dirty worktree → no WIP commit', async () => {
+      const { deps, execGit } = makeDeps({ revList: '0\n', dirty: true, resuming: true });
+      // Stop right after the guard point: the resumed rebase itself (rebaseResolvingConflicts) is out of scope here
+      // and would keep staging through the same execGit mock.
+      const stop = new Error('stop after guard');
+      await expect(run({ ...deps, throwIfCancelled: () => { throw stop; } })).rejects.toBe(stop);
+      expect(execGit.mock.calls.filter(isWip)).toHaveLength(0);
+    });
+
+    it('AC5: WIP commit throws + count 0 → warns, still skips and returns true', async () => {
+      const { deps } = makeDeps({
+        revList: '0\n', dirty: true,
+        execGit: async (args: string[]) => { if (args[0] === 'commit') throw new Error('hook exploded'); },
+      });
+      const { result, log } = await run(deps);
+      expect(result).toBe(true);
+      expect(log).toContain('[WARN] Could not auto-commit dirty worktree before rebase');
+      expect(log).toContain('skipping rebase');
+    });
+  });
+
   it('logs a warning and continues when the fetch rejects', async () => {
     const logFile = join(project.taskDir, 'output.log');
     const worktreePath = join(project.root, 'worktrees', 'test-task');
