@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, existsSync, appendFileSync, unlinkSync, rmSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, appendFileSync, unlinkSync, rmSync, statSync } from 'fs';
 import path from 'path';
 import { processManager } from './process-manager';
 import { readContainerConfig, containerManager, hostToContainerPath, checkDockerAvailable } from './container-manager';
@@ -292,8 +292,13 @@ export class Orchestrator {
     const clearsQaArtifacts = targetPhase === 'spec' || targetPhase === 'plan'
       || targetPhase === 'implement' || targetPhase === 'qa-review';
     let priorQaReport: QaReport | undefined;
+    let priorQaReportAt: number | undefined;
     if (clearsQaArtifacts) {
-      try { priorQaReport = JSON.parse(readFileSync(path.join(dir, 'qa_report.json'), 'utf-8')); } catch { /* no report to carry forward */ }
+      try {
+        const reportPath = path.join(dir, 'qa_report.json');
+        priorQaReport = JSON.parse(readFileSync(reportPath, 'utf-8'));
+        priorQaReportAt = Math.floor(statSync(reportPath).mtimeMs / 1000);
+      } catch { /* no report to carry forward */ }
     }
 
     // Determine actual start phase and clear stale artifacts
@@ -372,7 +377,7 @@ export class Orchestrator {
     // re-checked the same artifacts, instead of resuming the incomplete subtasks.
     if (clearsQaArtifacts && priorQaReport?.overall === 'FAIL' && priorQaReport.fail_type !== ORCHESTRATOR_FAIL_TYPE
       && !enteredSpecRevisionMode) {
-      writeQaFeedback(dir, priorQaReport);
+      writeQaFeedback(dir, priorQaReport, undefined, undefined, priorQaReportAt);
     }
 
     // Do NOT persist startPhase here — persistAndEmitPhase (called from deep

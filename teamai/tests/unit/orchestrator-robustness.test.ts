@@ -92,7 +92,8 @@ vi.mock('../../src/lib/container-manager', () => ({
 // ── Imports after mocks ──
 
 import { Orchestrator } from '../../src/lib/orchestrator';
-import { buildSyntheticReworkDescription, isInfraError, tryCherryPickWithRecovery, _recoverSubtaskBranchBeforeDelete, _recoverStBranchCommits, clearWorktreeDirectoryOrThrow, preserveUncommittedWork, relocateStuckWorktree, sweepAbandonedWorktreeRelocations, integrateGroup, runSubtaskSession, persistCompletedSubtasks, reconcileSubtaskCompletionFromDeliverables, relevantDeliverables, repairStuckCherryPick, checkSubtaskScope, scopeArbitrationDeps } from '../../src/lib/orchestrator/implement';
+import { buildSyntheticReworkDescription, isInfraError, tryCherryPickWithRecovery, _recoverSubtaskBranchBeforeDelete, _recoverStBranchCommits, clearWorktreeDirectoryOrThrow, preserveUncommittedWork, relocateStuckWorktree, sweepAbandonedWorktreeRelocations, integrateGroup, runSubtaskSession, persistCompletedSubtasks, reconcileSubtaskCompletionFromDeliverables, repairStuckCherryPick, checkSubtaskScope, scopeArbitrationDeps } from '../../src/lib/orchestrator/implement';
+import { relevantDeliverables } from '../../src/lib/orchestrator/qa-feedback';
 import type { ImplementDeps, ImplementPipeline } from '../../src/lib/orchestrator/implement';
 import type { PlanSubtask } from '../../src/lib/orchestrator/types';
 import { resolveWorktreeDirName } from '../../src/lib/orchestrator/helpers';
@@ -8042,19 +8043,19 @@ describe('reconcileSubtaskCompletionFromDeliverables', () => {
     expect(subtasks[0].completed).toBe(true);
   });
 
-  it('leaves a QA-rework subtask incomplete when its files_to_create were last committed before the rework feedback was written', async () => {
+  it('leaves a QA-rework subtask incomplete when its files_to_create were last committed before the send-back', async () => {
     // Regression test for task a-later-demo-task: subtask 15's files_to_create
     // survived from a commit two rounds back and the rework never touched them.
     mkdirSync(join(worktreePath, 'scripts', 'job_logs'), { recursive: true });
     writeFileSync(join(worktreePath, 'scripts', 'job_logs', 'a.log'), 'stale evidence');
     writeFileSync(join(worktreePath, 'scripts', 'job_logs', 'b.log'), 'stale evidence');
-    writeFileSync(join(project.taskDir, 'qa_feedback.md'), '# QA Feedback\n\nRe-run the job.\n');
 
     const subtasks = [
       {
         id: 5, title: 'Run job', description: '', files: [], acceptance_criteria: [],
         files_to_create: ['scripts/job_logs/a.log', 'scripts/job_logs/b.log'],
         completed: false, qa_flagged: true,
+        rework: { since: Math.floor(Date.now() / 1000), files: ['scripts/job_logs/a.log', 'scripts/job_logs/b.log'] },
       },
     ] as any[];
 
@@ -8118,11 +8119,11 @@ describe('reconcileSubtaskCompletionFromDeliverables', () => {
         id: 4, title: 'Run job', description: '', files: [], acceptance_criteria: [],
         files_to_create: ['scripts/job_logs/a.log', 'scripts/job_logs/b.log', 'scripts/job_logs/c.log'],
         completed: false, qa_flagged: true,
+        rework: { since: Math.floor(Date.now() / 1000), files: ['scripts/job_logs/a.log'] },
       },
     ] as any[];
-    writeFileSync(join(project.taskDir, 'qa_feedback.md'), '# QA Feedback\n\n<!-- teamai:files_to_fix ["scripts/job_logs/a.log"] -->\n');
 
-    // a.log was recommitted after the feedback; b/c stay as committed long ago.
+    // a.log was recommitted after the send-back; b/c stay as committed long ago.
     const execGitCapture = vi.fn(async (args: string[]) => {
       if (args[0] !== 'log') return '';
       return args[args.length - 1] === 'scripts/job_logs/a.log' ? String(Math.floor(Date.now() / 1000) + 100) : '1';
@@ -8133,17 +8134,17 @@ describe('reconcileSubtaskCompletionFromDeliverables', () => {
     expect(subtasks[0].completed).toBe(true);
   });
 
-  it('requires ALL files_to_create of a QA-rework subtask to be recommitted when no feedback narrows the dispatch', async () => {
+  it('requires every file in the rework record to be recommitted', async () => {
     mkdirSync(join(worktreePath, 'scripts', 'job_logs'), { recursive: true });
     writeFileSync(join(worktreePath, 'scripts', 'job_logs', 'a.log'), 'x');
     writeFileSync(join(worktreePath, 'scripts', 'job_logs', 'b.log'), 'x');
-    writeFileSync(join(project.taskDir, 'qa_feedback.md'), '# QA Feedback\n\nFix it.\n');
 
     const subtasks = [
       {
         id: 4, title: 'Run job', description: '', files: [], acceptance_criteria: [],
         files_to_create: ['scripts/job_logs/a.log', 'scripts/job_logs/b.log'],
         completed: false, qa_flagged: true,
+        rework: { since: Math.floor(Date.now() / 1000), files: ['scripts/job_logs/a.log', 'scripts/job_logs/b.log'] },
       },
     ] as any[];
 

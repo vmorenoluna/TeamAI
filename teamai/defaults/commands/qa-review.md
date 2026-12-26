@@ -41,6 +41,14 @@ Check whether a previous `qa_report.json` already exists in `.teamai/{slug}/`.
 
 This means on a rework pass where only one criterion failed and its file was changed, QA only needs to re-verify that one criterion — not all of them.
 
+### No-change claims
+
+A `ℹ️ NO-CHANGE CLAIMS` header lists subtasks whose coder reported that nothing had
+to change. A claim is unverified. For each one, check the subtask's acceptance
+criteria and any finding you sent back against the code as it is now, even where a
+carried-forward PASS would otherwise skip it. If the claim does not hold, report it
+as a FAIL with that subtask in `subtask_ids`.
+
 ## Review Process
 
 ### Step 1–4: Gather Evidence

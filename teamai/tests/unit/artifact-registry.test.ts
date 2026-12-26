@@ -241,6 +241,15 @@ const REGISTRY_COVERAGE: RegistryExpectation[] = [
     inRequiredArtifacts: false,
     inRevisionCleanup: false,
   })),
+  // ── No-change claims (cleared together with plan.json) ──────────────────
+  {
+    file: 'no_change-st{N}.json',
+    usedIn: ['no-change-claims.ts (implement gates, QA request)'],
+    inPhaseArtifacts: true,
+    inCleanupArtifacts: true,
+    inRequiredArtifacts: false,
+    inRevisionCleanup: false,
+  },
   // ── Scoped planner replan preserve-list snapshot ────────────────────────
   {
     file: 'plan_preserve_snapshot.json',

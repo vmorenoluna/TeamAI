@@ -45,8 +45,6 @@ function extractReferencedSubtaskIds(text: string, subtasks: PlanSubtask[]): num
   return [...ids];
 }
 
-const FILES_TO_FIX_MARKER = /<!-- teamai:files_to_fix (\[.*?\]) -->/;
-
 /**
  * The files QA says need changing, unioned over every FAIL criterion and
  * additional issue; null when QA didn't say (any failing item lacks a
@@ -62,22 +60,42 @@ export function collectFilesToFix(report: QaReport): string[] | null {
   return [...new Set(items.flatMap(i => i.files_to_fix!.map(f => f.trim().replace(/\\/g, '/'))))].filter(Boolean);
 }
 
-/** Read back what writeQaFeedback recorded; null = unspecified (or no feedback file). */
-export function readFilesToFix(specPath: string): string[] | null {
-  try {
-    const m = FILES_TO_FIX_MARKER.exec(readFileSync(path.join(specPath, 'qa_feedback.md'), 'utf-8'));
-    if (!m) return null;
-    const parsed: unknown = JSON.parse(m[1]);
-    return Array.isArray(parsed) ? parsed.filter((f): f is string => typeof f === 'string') : null;
-  } catch { return null; }
+/**
+ * The `files_to_create` paths a rework must freshly (re)commit. Freshness exists
+ * to reject stale evidence the rework was meant to produce, so only the
+ * deliverables QA said need fixing count. `filesToFix` null = QA didn't say, so
+ * every deliverable is relevant; an empty array = QA asserts no file needs to
+ * change, so none is required to be fresh.
+ *
+ * @internal — exported for unit tests only. Not part of the public API.
+ */
+export function relevantDeliverables(filesToCreate: string[], filesToFix: string[] | null): string[] {
+  if (filesToFix === null) return filesToCreate;
+  const fix = new Set(filesToFix);
+  return filesToCreate.filter(f => fix.has(f));
 }
 
-/** Write QA feedback for bouncing back to implement */
+/** Re-open a subtask QA failed and record what its rework has to re-commit. */
+function sendBack(subtask: PlanSubtask, filesToFix: string[] | null, since: number): void {
+  subtask.qa_flagged = true;
+  subtask.completed = false;
+  const files = relevantDeliverables(subtask.files_to_create ?? [], filesToFix);
+  if (files.length > 0) subtask.rework = { since, files };
+  else delete subtask.rework;
+}
+
+/**
+ * Write QA feedback for bouncing back to implement, and re-open the subtasks it
+ * names. `since` (epoch seconds) is when QA raised these findings: pass the
+ * original time when replaying an earlier report, so work already done for it
+ * still counts.
+ */
 export function writeQaFeedback(
   specPath: string,
   report: QaReport,
   persistedCriterionFailCounts?: Record<string, number>,
   persistedAdditionalIssueCounts?: Record<string, number>,
+  since: number = Math.floor(Date.now() / 1000),
 ): void {
   const feedbackPath = path.join(specPath, 'qa_feedback.md');
   let content = `# QA Feedback\n\n`;
@@ -146,7 +164,6 @@ export function writeQaFeedback(
     content += filesToFix.length > 0
       ? filesToFix.map(f => `- ${f}\n`).join('')
       : `(none — QA asserts no file needs to change)\n`;
-    content += `\n<!-- teamai:files_to_fix ${JSON.stringify(filesToFix)} -->\n`;
   }
   writeFileSync(feedbackPath, content);
 
@@ -188,8 +205,7 @@ export function writeQaFeedback(
                   // "completed": true forever, with nothing left to correct it.
                   if (!subtask.acceptance_criteria) subtask.acceptance_criteria = [];
                   subtask.acceptance_criteria.push(`[QA CORRECTION: ${c.fix_needed}]`);
-                  subtask.qa_flagged = true;
-                  subtask.completed = false;
+                  sendBack(subtask, filesToFix, since);
                   modified = true;
                   continue;
                 }
@@ -220,8 +236,7 @@ export function writeQaFeedback(
                 );
                 if (idx >= 0) {
                   subtask.acceptance_criteria[idx] += ` [QA CORRECTION: ${c.fix_needed}]`;
-                  subtask.qa_flagged = true;
-                  subtask.completed = false;
+                  sendBack(subtask, filesToFix, since);
                   modified = true;
                 }
               }
@@ -251,8 +266,7 @@ export function writeQaFeedback(
                 if (!targetedIds.includes(subtask.id)) continue;
                 if (!subtask.acceptance_criteria) subtask.acceptance_criteria = [];
                 subtask.acceptance_criteria.push(`[QA ISSUE: ${desc}${fix ? ` → Fix: ${fix}` : ''}]`);
-                subtask.qa_flagged = true;
-                subtask.completed = false;
+                sendBack(subtask, filesToFix, since);
                 modified = true;
               }
               continue;
@@ -268,8 +282,7 @@ export function writeQaFeedback(
               })) {
                 if (!subtask.acceptance_criteria) subtask.acceptance_criteria = [];
                 subtask.acceptance_criteria.push(`[QA ISSUE: ${desc}${fix ? ` → Fix: ${fix}` : ''}]`);
-                subtask.qa_flagged = true;
-                subtask.completed = false;
+                sendBack(subtask, filesToFix, since);
                 modified = true;
               }
             }
