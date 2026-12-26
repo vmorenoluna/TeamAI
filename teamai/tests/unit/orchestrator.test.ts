@@ -214,6 +214,47 @@ describe('Orchestrator', () => {
       await expect(orch.runTask(testData.taskId, 'test', 'spec')).rejects.toThrow(ContainerDockerMissingError);
     });
 
+    it('tells the user and the dialog that Docker did not respond, when the probe timed out', async () => {
+      testData = setupTestProject();
+      vi.mocked(readContainerConfig).mockReturnValue({ enabled: true, explicit: true });
+      vi.mocked(checkDockerAvailable).mockResolvedValue(false);
+      setDockerEngineProblem('unresponsive');
+      mockEmit.mockClear();
+      try {
+        const orch = makeOrch(testData.root, getOrchestrator);
+        await expect(orch.runTask(testData.taskId, 'test', 'spec')).rejects.toThrow(/did not answer within 60s/);
+        expect(mockEmit).toHaveBeenCalledWith('container-docker-missing', expect.objectContaining({ unresponsive: true }));
+      } finally {
+        setDockerEngineProblem(null);
+      }
+    });
+
+    it('waits for a probe in flight before deciding, when no container.json settles it', async () => {
+      testData = setupTestProject();
+      let answered = false;
+      let answer: () => void = () => {};
+      global.__dockerAvailability = {
+        value: null, checkedAt: 0,
+        inFlight: new Promise<boolean>(resolve => { answer = () => { answered = true; resolve(false); }; }),
+      };
+      vi.mocked(readContainerConfig).mockImplementation(() => ({ enabled: answered, explicit: false }));
+      vi.mocked(checkDockerAvailable).mockResolvedValue(false);
+      try {
+        const orch = makeOrch(testData.root, getOrchestrator);
+        const run = orch.runTask(testData.taskId, 'test', 'spec');
+        const settled = vi.fn();
+        run.then(settled, settled);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(settled).not.toHaveBeenCalled();
+
+        answer();
+        // The answer turned container mode on, so the gate now applies.
+        await expect(run).rejects.toThrow(ContainerDockerMissingError);
+      } finally {
+        global.__dockerAvailability = undefined;
+      }
+    });
+
     it('throws ContainerEngineUnsupportedError (not "Docker is not running") when Docker serves Windows containers', async () => {
       testData = setupTestProject();
       vi.mocked(readContainerConfig).mockReturnValue({ enabled: true, explicit: true });
@@ -245,6 +286,7 @@ describe('Orchestrator', () => {
 
       expect(mockEmit).toHaveBeenCalledWith('container-docker-missing', {
         projectRoot: testData.root,
+        unresponsive: false,
       });
     });
 
@@ -264,7 +306,7 @@ describe('Orchestrator', () => {
       ]);
 
       expect(err).toBeInstanceOf(ContainerDockerMissingError);
-      expect(mockEmit).toHaveBeenCalledWith('container-docker-missing', { projectRoot: testData.root });
+      expect(mockEmit).toHaveBeenCalledWith('container-docker-missing', { projectRoot: testData.root, unresponsive: false });
       expect(checkDockerAvailable).toHaveBeenCalledWith({ force: true });
       expect((orch as AnyOrch).taskStore.getById(testData.taskId).phase).toBe('backlog');
       expect(mockCreateSession).not.toHaveBeenCalled();
@@ -413,6 +455,7 @@ describe('Orchestrator', () => {
 
       expect(mockEmit).toHaveBeenCalledWith('container-docker-missing', {
         projectRoot: testData.root,
+        unresponsive: false,
       });
     });
 

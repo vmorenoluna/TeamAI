@@ -92,8 +92,8 @@ export function attachWsRelay(appEvents: EventEmitter, getClients: () => Iterabl
   on('container-validation', (data: { projectRoot: string; step: unknown }) =>
     broadcast(data, JSON.stringify({ type: 'container-validation', projectRoot: data.projectRoot, step: data.step })));
 
-  on('container-docker-missing', (data: { projectRoot: string }) =>
-    broadcast(data, JSON.stringify({ type: 'container-docker-missing', projectRoot: data.projectRoot })));
+  on('container-docker-missing', (data: { projectRoot: string; unresponsive: boolean }) =>
+    broadcast(data, JSON.stringify({ type: 'container-docker-missing', projectRoot: data.projectRoot, unresponsive: data.unresponsive })));
 
   on('container-validation-failed', (data: { projectRoot: string; message: string }) =>
     broadcast(data, JSON.stringify({ type: 'container-validation-failed', projectRoot: data.projectRoot, message: data.message })));

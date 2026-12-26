@@ -7,11 +7,12 @@ interface Props {
   projectPath: string | null;
 }
 
-/** Dialog shown when container mode is enabled but Docker is not running.
+/** Dialog shown when container mode is enabled but Docker is not running or not answering.
  *  Listens for the container-docker-missing WebSocket event and offers
  *  two resolutions: disable container mode, or acknowledge Docker is now running. */
 export function ContainerDockerMissingDialog({ projectPath }: Props) {
   const [visible, setVisible] = useState(false);
+  const [unresponsive, setUnresponsive] = useState(false);
   const [resolving, setResolving] = useState(false); // disable-container-mode in flight
   const [dockerChecking, setDockerChecking] = useState(false); // cache-reset in flight
 
@@ -20,6 +21,7 @@ export function ContainerDockerMissingDialog({ projectPath }: Props) {
     try {
       const msg = JSON.parse(e.data);
       if (msg.type === 'container-docker-missing' && msg.projectRoot === projectPath) {
+        setUnresponsive(msg.unresponsive === true);
         setVisible(true);
       }
     } catch { /* ignore malformed messages */ }
@@ -81,11 +83,11 @@ export function ContainerDockerMissingDialog({ projectPath }: Props) {
           </div>
           <div>
             <h2 className="text-base font-semibold text-amber-300">
-              Docker Not Running
+              {unresponsive ? 'Docker Not Responding' : 'Docker Not Running'}
             </h2>
             <p className="mt-1 text-sm text-slate-400 leading-relaxed">
-              Container mode is enabled for this project, but Docker is not
-              running. TeamAI cannot start or resume tasks without the container
+              Container mode is enabled for this project, but Docker {unresponsive ? 'did not answer in time' : 'is not running'}.
+              TeamAI cannot start or resume tasks without the container
               environment.
             </p>
           </div>
@@ -93,7 +95,7 @@ export function ContainerDockerMissingDialog({ projectPath }: Props) {
 
         {/* Action hint */}
         <p className="text-xs text-slate-500 mb-4 pl-[52px]">
-          Start Docker Desktop and wait for it to be ready, or disable container
+          {unresponsive ? 'Wait for Docker Desktop to be ready, or restart it,' : 'Start Docker Desktop and wait for it to be ready,'} or disable container
           mode to run tasks directly on your host machine.
         </p>
 
@@ -120,7 +122,7 @@ export function ContainerDockerMissingDialog({ projectPath }: Props) {
                 Checking Docker…
               </span>
             ) : (
-              <>I&apos;ve Started Docker</>
+              <>{unresponsive ? 'Check Again' : 'I\u2019ve Started Docker'}</>
             )}
           </button>
         </div>

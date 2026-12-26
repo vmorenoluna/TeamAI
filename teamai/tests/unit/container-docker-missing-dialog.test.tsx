@@ -251,3 +251,30 @@ describe('ContainerDockerMissingDialog', () => {
     });
   });
 });
+
+describe('ContainerDockerMissingDialog, unresponsive Docker', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    wsOnMessage = null;
+    mockResetDockerAvailability.mockResolvedValue(undefined);
+  });
+
+  const show = (unresponsive: boolean) => {
+    render(<ContainerDockerMissingDialog projectPath="/test/project" />);
+    act(() => fireWsMessage({ type: 'container-docker-missing', projectRoot: '/test/project', unresponsive }));
+  };
+
+  it('says Docker is not responding, and offers to check again', async () => {
+    show(true);
+    expect(screen.getByText('Docker Not Responding')).toBeInTheDocument();
+    expect(screen.queryByText('Docker Not Running')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('Check Again'));
+    await waitFor(() => expect(mockResetDockerAvailability).toHaveBeenCalled());
+  });
+
+  it('keeps the not-running wording otherwise', () => {
+    show(false);
+    expect(screen.getByText('Docker Not Running')).toBeInTheDocument();
+    expect(screen.queryByText('Docker Not Responding')).not.toBeInTheDocument();
+  });
+});

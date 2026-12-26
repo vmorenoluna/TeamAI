@@ -36,6 +36,7 @@ import type { TaskPipeline, QaReport, PlanSubtask, SessionOptsResult } from './t
 import { ORCHESTRATOR_FAIL_TYPE } from './types';
 import type { FailureReason } from './qa-feedback';
 import { readNoChangeClaim } from './no-change-claims';
+import { dockerUnavailableMessage } from '../container-engine';
 import {
   listPendingScopeReports, readScopeRejections, writeScopeReport, runScopeArbitration, integrateHeldSubtasks,
   writeScopeBudgetFailReport, readScopeDeferral, recordScopeDeferral, clearScopeDeferral, type ScopeArbitrationDeps,
@@ -283,7 +284,8 @@ export async function ensureWorktree(
   const containerCfg = readContainerConfig(deps.projectRoot);
   if (containerCfg.enabled && !containerCfg.explicit) {
     if (!(await checkDockerAvailable({ force: true }))) {
-      throw new PipelineConfigError('Docker is not running. Start Docker Desktop and move the task back to In Progress to retry.');
+      const { problem, remedy } = dockerUnavailableMessage();
+      throw new PipelineConfigError(`${problem}. ${remedy} and move the task back to In Progress to retry.`);
     }
   }
 

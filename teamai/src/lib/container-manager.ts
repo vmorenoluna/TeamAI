@@ -5,7 +5,7 @@ import { EventEmitter } from 'events';
 import path from 'path';
 import { warn as logWarn, log } from './logger';
 import { getToolPath } from './tool-checker';
-import { getDockerEngineProblem, setDockerEngineProblem } from './container-engine';
+import { getDockerEngineProblem, setDockerEngineProblem, DOCKER_COMMAND_TIMEOUT_MS, type DockerEngineProblem, type DockerAvailabilityCache } from './container-engine';
 import { assertNotApiProcess } from './process-role';
 import { logToOutput } from './orchestrator/helpers';
 
@@ -96,15 +96,9 @@ function devcontainerBin(): string {
 // Negative results expire after 60s — Docker Desktop may not have finished
 // starting when the server boots (common after a machine reboot). Without
 // TTL, a single failed check at startup permanently disables container mode.
-// The probe is async so `docker info` (up to 2s) never blocks the shared Node
+// The probe is async so a slow `docker info` never blocks the shared Node
 // event loop; the cache lives on `global` so every module instance shares it.
 const DOCKER_AVAILABLE_NEGATIVE_TTL_MS = 60_000;
-
-interface DockerAvailabilityCache {
-  value: boolean | null;
-  checkedAt: number;
-  inFlight: Promise<boolean> | null;
-}
 
 function dockerCache(): DockerAvailabilityCache {
   return global.__dockerAvailability ??= { value: null, checkedAt: 0, inFlight: null };
@@ -124,25 +118,27 @@ function probeDocker(cache: DockerAvailabilityCache): Promise<boolean> {
   const self: { probe?: Promise<boolean> } = {};
   const probe = (async () => {
     let available: boolean;
-    let unsupported: 'windows' | null = null;
+    let problem: DockerEngineProblem = null;
     try {
-      const { stdout } = await execFileAsync(getToolPath('docker'), ['info', '--format', '{{.OSType}}'], { timeout: 2000 });
+      const { stdout } = await execFileAsync(getToolPath('docker'), ['info', '--format', '{{.OSType}}'], { timeout: DOCKER_COMMAND_TIMEOUT_MS });
       const osType = String(stdout ?? '').trim().toLowerCase();
-      unsupported = osType === 'windows' ? 'windows' : null;
-      available = unsupported === null;
-      if (unsupported && getDockerEngineProblem() !== 'windows') {
+      problem = osType === 'windows' ? 'windows' : null;
+      available = problem === null;
+      if (problem && getDockerEngineProblem() !== 'windows') {
         logWarn('container',
           'Docker is serving Windows containers, which container mode does not support (it needs Linux containers). ' +
           'Switch Docker Desktop to Linux containers to use container mode; running without a container.');
       }
     } catch (err) {
       available = false;
+      // execFile sets `killed` when it stopped the process itself, i.e. on timeout.
+      if ((err as { killed?: boolean }).killed) problem = 'unresponsive';
       // Only log on first failure to avoid spamming every 60s on retry
       if (!wasCachedNegative) logWarn('container', 'docker info check failed', err);
     }
     // A reset while the probe was running orphans it — don't repopulate the cache.
     if (cache.inFlight === self.probe) {
-      setDockerEngineProblem(unsupported);
+      setDockerEngineProblem(problem);
       cache.value = available;
       cache.checkedAt = available ? 0 : Date.now();
       if (available && wasCachedNegative) log('container', 'Docker is now available — container mode re-enabled');
@@ -310,7 +306,7 @@ export class ContainerManager extends EventEmitter {
         'ps', '-a',
         '--filter', `label=${label}`,
         '--format', '{{.Status}}',
-      ], { timeout: 10000 })).stdout.trim();
+      ], { timeout: DOCKER_COMMAND_TIMEOUT_MS })).stdout.trim();
       if (out.includes('Up')) return 'running';   // container is up
       // Any other output (Exited, Created, etc.) means it's not running — treat as stoppable
       if (out) return 'stopped';
@@ -326,12 +322,12 @@ export class ContainerManager extends EventEmitter {
       const label = `devcontainer.local_folder=${normalized}`;
       const containerId = (await execFileAsync(getToolPath('docker'), [
         'ps', '--filter', `label=${label}`, '--format', '{{.ID}}',
-      ], { timeout: 5000 })).stdout.trim();
+      ], { timeout: DOCKER_COMMAND_TIMEOUT_MS })).stdout.trim();
       if (!containerId) return null;
 
       const mountsJson = (await execFileAsync(getToolPath('docker'), [
         'inspect', containerId, '--format', '{{json .Mounts}}',
-      ], { timeout: 5000 })).stdout.trim();
+      ], { timeout: DOCKER_COMMAND_TIMEOUT_MS })).stdout.trim();
       const mounts: Array<{ Source: string; Destination: string }> = JSON.parse(mountsJson);
 
       const normalizedRoot = projectRoot.replace(/\\/g, '/').toLowerCase();
@@ -392,7 +388,7 @@ export class ContainerManager extends EventEmitter {
     try {
       const { stdout } = await execFileAsync(getToolPath('docker'), [
         'inspect', '--format', '{{.State.Running}}', containerId,
-      ], { timeout: 5000 });
+      ], { timeout: DOCKER_COMMAND_TIMEOUT_MS });
       return stdout.trim() === 'true';
     } catch {
       return false;
@@ -454,7 +450,7 @@ export class ContainerManager extends EventEmitter {
     try {
       const version = (await execFileAsync(getToolPath('docker'), [
         'exec', containerId, 'claude', '--version',
-      ], { timeout: 5000 })).stdout.trim();
+      ], { timeout: DOCKER_COMMAND_TIMEOUT_MS })).stdout.trim();
       const message = `◆ Container claude-code: ${version}\n`;
       if (logFile) logToOutput(path.dirname(logFile), message);
       this.emit('container-log', { projectRoot, message: message.trim() });
@@ -497,7 +493,7 @@ export class ContainerManager extends EventEmitter {
     try {
       await execFileAsync(getToolPath('docker'), [
         'exec', '-u', readContainerRemoteUser(projectRoot), containerId, 'node', '-e', script, workspaceFolder,
-      ], { timeout: 10000 });
+      ], { timeout: DOCKER_COMMAND_TIMEOUT_MS });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       const message = `✗ Could not record workspace trust for ${workspaceFolder} in the container: ${detail}\n`;
@@ -846,7 +842,6 @@ export class ContainerManager extends EventEmitter {
 
 declare global {
   var __containerManager: ContainerManager | undefined;
-  var __dockerAvailability: DockerAvailabilityCache | undefined;
 }
 
 export const containerManager: ContainerManager =
