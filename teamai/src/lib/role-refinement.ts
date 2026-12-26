@@ -22,6 +22,8 @@
 import { randomUUID, createHash } from 'crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, renameSync } from 'fs';
 import { basename, join } from 'path';
+import { readdir } from 'fs/promises';
+import { readTextIfExists, isMissing } from './fs-async';
 import { TaskStore } from './task-store';
 import { writeRoleFile } from './role-files';
 import { resolveProvider, providerToSessionOpts } from './providers';
@@ -168,15 +170,37 @@ export function getRoleRefinementConfig(projectRoot: string): RoleRefinementConf
   try {
     const p = join(projectRoot, '.teamai', CONFIG_FILE);
     if (!existsSync(p)) return { ...DEFAULT_ROLE_REFINEMENT_CONFIG };
-    const cfg = JSON.parse(readFileSync(p, 'utf-8'));
-    return {
-      ...DEFAULT_ROLE_REFINEMENT_CONFIG,
-      ...cfg,
-      mode: isMode(cfg.mode) ? cfg.mode : DEFAULT_ROLE_REFINEMENT_CONFIG.mode,
-    };
+    return mergeConfig(JSON.parse(readFileSync(p, 'utf-8')));
   } catch {
     return { ...DEFAULT_ROLE_REFINEMENT_CONFIG };
   }
+}
+
+/** Shared by the sync and async readers: merge a parsed config over defaults. */
+function mergeConfig(cfg: unknown): RoleRefinementConfig {
+  if (typeof cfg !== 'object' || cfg === null) return { ...DEFAULT_ROLE_REFINEMENT_CONFIG };
+  const c = cfg as Record<string, unknown>;
+  return {
+    ...DEFAULT_ROLE_REFINEMENT_CONFIG,
+    ...c,
+    mode: isMode(c.mode) ? c.mode : DEFAULT_ROLE_REFINEMENT_CONFIG.mode,
+  } as RoleRefinementConfig;
+}
+
+/**
+ * Async variant of getRoleRefinementConfig for request paths. Missing file,
+ * invalid JSON or a non-object value → defaults; any other read error rejects.
+ */
+export async function getRoleRefinementConfigAsync(projectRoot: string): Promise<RoleRefinementConfig> {
+  const text = await readTextIfExists(join(projectRoot, '.teamai', CONFIG_FILE));
+  if (text === null) return { ...DEFAULT_ROLE_REFINEMENT_CONFIG };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ...DEFAULT_ROLE_REFINEMENT_CONFIG };
+  }
+  return mergeConfig(parsed);
 }
 
 /** Persist the feature config (atomic temp-then-rename). */
@@ -233,19 +257,70 @@ export function getSuggestion(projectRoot: string, id: string): RoleRefinementSu
   }
 }
 
+/** Shared by sync and async listing: is this directory entry a suggestion record file? */
+function isSuggestionFile(f: string): boolean {
+  return f.endsWith('.json') && !f.includes('.analysis.');
+}
+
+/** Shared by sync and async listing: newest first, then id ascending. */
+function sortSuggestions(records: RoleRefinementSuggestion[]): RoleRefinementSuggestion[] {
+  return records.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id));
+}
+
+/** Async variant of getSuggestion: missing/unparseable → null; other read errors reject. */
+export async function getSuggestionAsync(projectRoot: string, id: string): Promise<RoleRefinementSuggestion | null> {
+  const text = await readTextIfExists(suggestionPath(projectRoot, id));
+  if (text === null) return null;
+  try {
+    return normalizeSuggestion(JSON.parse(text) as RoleRefinementSuggestion);
+  } catch {
+    return null;
+  }
+}
+
+/** Async variant of listSuggestions. Missing dir → []; other I/O errors reject. */
+export async function listSuggestionsAsync(projectRoot: string): Promise<RoleRefinementSuggestion[]> {
+  const dir = refinementsDir(projectRoot);
+  let files: string[];
+  try {
+    files = await readdir(dir);
+  } catch (err) {
+    if (isMissing(err)) return [];
+    throw err;
+  }
+  const read = await Promise.all(
+    files.filter(isSuggestionFile).map(async (f): Promise<RoleRefinementSuggestion | null> => {
+      const text = await readTextIfExists(join(dir, f));
+      if (text === null) return null;
+      try {
+        const record = JSON.parse(text) as RoleRefinementSuggestion;
+        return record && record.id ? normalizeSuggestion(record) : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return sortSuggestions(read.filter((r): r is RoleRefinementSuggestion => r !== null));
+}
+
+/** Async variant of suggestionsForTask. */
+export async function suggestionsForTaskAsync(projectRoot: string, taskId: string): Promise<RoleRefinementSuggestion[]> {
+  return (await listSuggestionsAsync(projectRoot)).filter(s => s.sourceTaskIds.includes(taskId));
+}
+
 /** List all suggestion records, newest first. Excludes the raw `.analysis.json` payloads. */
 export function listSuggestions(projectRoot: string): RoleRefinementSuggestion[] {
   const dir = refinementsDir(projectRoot);
   if (!existsSync(dir)) return [];
   const records: RoleRefinementSuggestion[] = [];
   for (const f of readdirSync(dir)) {
-    if (!f.endsWith('.json') || f.includes('.analysis.')) continue;
+    if (!isSuggestionFile(f)) continue;
     try {
       const record = JSON.parse(readFileSync(join(dir, f), 'utf-8')) as RoleRefinementSuggestion;
       if (record && record.id) records.push(normalizeSuggestion(record));
     } catch { /* unreadable — skip */ }
   }
-  return records.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id));
+  return sortSuggestions(records);
 }
 
 export function suggestionsForTask(projectRoot: string, taskId: string): RoleRefinementSuggestion[] {

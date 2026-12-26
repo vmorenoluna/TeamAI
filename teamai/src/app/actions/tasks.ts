@@ -9,7 +9,7 @@ import { getActiveProjectPath } from './projects';
 import { revalidatePath } from 'next/cache';
 import type { PlanData } from '@/lib/stream-types';
 import { getAwaitingReviewReason } from '@/lib/task-utils';
-import { getRoleRefinementConfig, suggestionsForTask, type RoleRefinementMode, type RoleRefinementSuggestion } from '@/lib/role-refinement';
+import { getRoleRefinementConfigAsync, suggestionsForTaskAsync, type RoleRefinementMode, type RoleRefinementSuggestion } from '@/lib/role-refinement';
 import { join } from 'path';
 import { readdir, readFile } from 'fs/promises';
 import { engineCall } from '@/engine/engine-client';
@@ -303,14 +303,14 @@ export async function getTaskFull(taskId: string) {
   // Keep every non-dismissed outcome for this task visible. The task record
   // still stores the newest ID for compatibility, but the suggestion directory
   // is the source of truth for repeat analyses and their history.
-  const refinementSuggestions = suggestionsForTask(projectPath, taskId)
+  const refinementSuggestions = (await suggestionsForTaskAsync(projectPath, taskId))
     .filter(s => s.status !== 'dismissed' && s.status !== 'superseded');
   const refinementSuggestion: RoleRefinementSuggestion | null =
     refinementSuggestions.find(s => s.id === task.refinementSuggestionId)
     ?? refinementSuggestions[0]
     ?? null;
   let refinementMode: RoleRefinementMode = 'manual';
-  try { refinementMode = getRoleRefinementConfig(projectPath).mode; } catch { /* default */ }
+  try { refinementMode = (await getRoleRefinementConfigAsync(projectPath)).mode; } catch { /* default */ }
   const roleFiles: Record<string, string> = {};
   try {
     const rolesDir = join(projectPath, '.claude', 'roles');

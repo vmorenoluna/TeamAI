@@ -4,11 +4,13 @@
  *
  *   AC4: pass-through spies on fs.readFileSync/readdirSync/existsSync/statSync/
  *        lstatSync see no call for a path under <project>/.teamai/ or
- *        <project>/.claude/roles/ while the read actions run. The Role
- *        Refinement config and suggestion store (.teamai/role-refinement.json,
- *        .teamai/role-refinements/) are deliberately still synchronous
- *        (deferred) and are the only allowed paths.
+ *        <project>/.claude/roles/ while the read actions run, including the
+ *        Role Refinement config and suggestion store
+ *        (.teamai/role-refinement.json, .teamai/role-refinements/). No
+ *        allow-list.
  *   AC5: the converted reads yield the same task data as before the change.
+ *   AC10: getTaskFull returns the Role Refinement mode and suggestions read
+ *        through the async readers.
  */
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 
@@ -64,6 +66,9 @@ import { getWorkflowTasks } from '@/app/actions/workflow';
 import { engineCall } from '@/engine/engine-client';
 import { getAnalytics } from '@/app/actions/analytics';
 import { getTaskReferences } from '@/app/actions/references';
+import {
+  getRefinementSuggestions, getRoleRefinementConfigAction, getSuggestionsForTask, getSuggestionById,
+} from '@/app/actions/role-refinement';
 
 const ID_A = 'task-a';
 const ID_B = 'task-b';
@@ -82,6 +87,28 @@ const QA_REPORT = { overall: 'PASS', criteria: [{ name: 'c1', result: 'PASS' }],
 const REASON = 'Spec phase produced no spec_summary.md';
 const SESSION_MAP = { st1: 'sess-1', qa: 'sess-qa' };
 const CODER_ROLE = '# Coder\nWrite boring code.\n';
+const REFINEMENT_ID = 'ref-1';
+const REFINEMENT_MODE = 'auto';
+const REFINEMENT_RECORD = {
+  id: REFINEMENT_ID,
+  createdAt: '2026-01-02T00:00:00.000Z',
+  updatedAt: '2026-01-02T00:00:00.000Z',
+  status: 'suggested',
+  trigger: 'manual',
+  model: null,
+  sourceTaskIds: [ID_A],
+  signature: 'sig-1',
+  isRolePromptGap: true,
+  contractGap: false,
+  contractFile: null,
+  rootCause: 'missing convention',
+  confidence: 'high',
+  diagnosis: 'add a rule',
+  edits: [],
+  appliedAt: null,
+  appliedBy: null,
+  backups: [],
+};
 
 let root: string;
 let dirA: string;
@@ -135,6 +162,9 @@ function buildFixture() {
   mkdirSync(join(root, '.claude', 'roles'), { recursive: true });
   writeFileSync(join(root, '.claude', 'roles', 'coder.md'), CODER_ROLE);
   writeFileSync(join(root, '.claude', 'roles', 'README.txt'), 'ignored');
+  writeFileSync(join(root, '.teamai', 'role-refinement.json'), JSON.stringify({ mode: REFINEMENT_MODE }));
+  mkdirSync(join(root, '.teamai', 'role-refinements'), { recursive: true });
+  writeFileSync(join(root, '.teamai', 'role-refinements', `${REFINEMENT_ID}.json`), JSON.stringify(REFINEMENT_RECORD));
   mockProjectPath = root;
 }
 
@@ -156,8 +186,11 @@ function spyCalls(): Array<{ fn: string; path: string }> {
 }
 
 describe('request-path reads use fs/promises (AC4)', () => {
-  it('makes no sync fs call under .teamai/ or .claude/roles/ outside the deferred role-refinement store', async () => {
+  it('makes no sync fs call under .teamai/ or .claude/roles/', async () => {
     for (const spy of Object.values(h.spies)) spy.mockClear();
+
+    // Independent wiring check: the test itself makes a sync call the spy must record.
+    existsSync(root);
 
     await getTasks();
     await getTask(ID_A);
@@ -167,21 +200,19 @@ describe('request-path reads use fs/promises (AC4)', () => {
     await getWorkflowTasks();
     await getAnalytics();
     await getTaskReferences(ID_A);
+    await getRefinementSuggestions();
+    await getRoleRefinementConfigAction();
+    await getSuggestionsForTask(ID_A);
+    await getSuggestionById(REFINEMENT_ID);
 
     const teamaiDir = join(resolve(root), '.teamai') + sep;
     const rolesDir = join(resolve(root), '.claude', 'roles');
-    const deferred = [
-      join(resolve(root), '.teamai', 'role-refinements'),
-      join(resolve(root), '.teamai', 'role-refinement.json'),
-    ];
-    const isDeferred = (p: string) => deferred.some(d => p === d || p.startsWith(d + sep));
 
     const calls = spyCalls();
-    // Wiring: the spies are live (getTaskFull reads the deferred refinement store synchronously).
-    expect(calls.length).toBeGreaterThan(0);
+    expect(calls).toContainEqual({ fn: 'existsSync', path: resolve(root) });
 
     const offenders = calls.filter(c =>
-      (c.path.startsWith(teamaiDir) || c.path === rolesDir || c.path.startsWith(rolesDir + sep)) && !isDeferred(c.path));
+      c.path.startsWith(teamaiDir) || c.path === rolesDir || c.path.startsWith(rolesDir + sep));
     expect(offenders).toEqual([]);
   }, 30_000);
 });
@@ -218,9 +249,10 @@ describe('request-path reads return unchanged results (AC5)', () => {
     expect(full.specPath).toBe(join(dirA, 'spec.md'));
     expect(full.awaitingReviewReason).toBe(REASON);
     expect(full.roleFiles).toEqual({ 'coder.md': CODER_ROLE });
-    expect(full.refinementMode).toBe('manual');
-    expect(full.refinementSuggestion).toBeNull();
-    expect(full.refinementSuggestions).toEqual([]);
+    // AC10: read through the async refinement readers.
+    expect(full.refinementMode).toBe(REFINEMENT_MODE);
+    expect(full.refinementSuggestions).toEqual([REFINEMENT_RECORD]);
+    expect(full.refinementSuggestion).toEqual(REFINEMENT_RECORD);
   }, 30_000);
 
   it('getTaskFull collapses a live spec equal to the highest snapshot into that version', async () => {

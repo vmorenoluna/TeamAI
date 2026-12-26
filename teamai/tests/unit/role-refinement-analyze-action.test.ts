@@ -13,10 +13,10 @@ vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }));
 vi.mock('@/app/actions/projects', () => ({ getActiveProjectPath: vi.fn(async () => '/proj') }));
 vi.mock('@/engine/engine-client', () => ({ engineCall }));
 vi.mock('@/lib/role-refinement', () => ({
-  getRoleRefinementConfig: vi.fn(() => ({ mode: 'manual' })),
-  listSuggestions: mockListSuggestions,
-  getSuggestion: vi.fn(),
-  suggestionsForTask: vi.fn(),
+  getRoleRefinementConfigAsync: vi.fn(async () => ({ mode: 'manual' })),
+  listSuggestionsAsync: mockListSuggestions,
+  getSuggestionAsync: vi.fn(),
+  suggestionsForTaskAsync: vi.fn(),
 }));
 
 import { revalidatePath } from 'next/cache';
@@ -75,7 +75,7 @@ describe('role-refinement action wrappers', () => {
   });
 
   it('read helpers stay local and do not call the engine', async () => {
-    mockListSuggestions.mockReturnValue([]);
+    mockListSuggestions.mockResolvedValue([]);
     await expect(getRefinementSuggestions()).resolves.toEqual([]);
     expect(mockListSuggestions).toHaveBeenCalledWith('/proj');
     expect(engineCall).not.toHaveBeenCalled();
