@@ -276,6 +276,92 @@ describe('PipelineConfigEditor', () => {
       expect(screen.getByText('Saved!')).toBeInTheDocument();
     });
 
+    it('clears the Saved! revert timer on unmount and does not fire afterwards', async () => {
+      vi.useFakeTimers();
+      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+      const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => { /* observed below */ });
+      try {
+        const { unmount } = render(<PipelineConfigEditor config={defaultConfig} />);
+
+        await act(async () => {
+          fireEvent.click(screen.getByRole('button', { name: 'Save Pipeline Config' }));
+        });
+        expect(screen.getByText('Saved!')).toBeInTheDocument();
+
+        // React/scheduler may call setTimeout too: pick the component's timer by its 2000 ms delay.
+        const idx = setTimeoutSpy.mock.calls.findIndex((c) => c[1] === 2000);
+        expect(idx).toBeGreaterThanOrEqual(0);
+        const timerId = setTimeoutSpy.mock.results[idx].value;
+
+        unmount();
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(timerId);
+
+        expect(() => vi.advanceTimersByTime(2100)).not.toThrow();
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+        setTimeoutSpy.mockRestore();
+        clearTimeoutSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps at most one 2000 ms timer pending across repeated saves and reverts 2100 ms after the first', async () => {
+      vi.useFakeTimers();
+      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+      const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+      try {
+        render(<PipelineConfigEditor config={defaultConfig} />);
+        let now = 0;
+
+        // pending = 2000 ms timers created − cleared − fired (fired = created ≥ 2000 ms ago)
+        const pending = () => {
+          const created: { id: unknown; at: number }[] = [];
+          setTimeoutSpy.mock.calls.forEach((c, i) => {
+            if (c[1] === 2000) created.push({ id: setTimeoutSpy.mock.results[i].value, at: createdAt[i] ?? 0 });
+          });
+          const cleared: unknown[] = clearTimeoutSpy.mock.calls.map((c) => c[0]);
+          return created.filter((t) => !cleared.includes(t.id) && now - t.at < 2000).length;
+        };
+        const createdAt: Record<number, number> = {};
+        const stamp = () => {
+          setTimeoutSpy.mock.calls.forEach((_, i) => {
+            if (!(i in createdAt)) createdAt[i] = now;
+          });
+        };
+        const advance = async (ms: number) => {
+          await act(async () => {
+            vi.advanceTimersByTime(ms);
+          });
+          now += ms;
+          stamp();
+          expect(pending()).toBeLessThanOrEqual(1);
+        };
+        const save = async () => {
+          await act(async () => {
+            fireEvent.click(screen.getByRole('button', { name: /^(Save Pipeline Config|Saved!)$/ }));
+          });
+          stamp();
+          expect(pending()).toBeLessThanOrEqual(1);
+        };
+
+        await save();
+        expect(screen.getByText('Saved!')).toBeInTheDocument();
+        await advance(500);
+        await save();
+        await advance(500); // t = 1000 ms
+        expect(screen.getByText('Saved!')).toBeInTheDocument();
+        await advance(1100); // t = 2100 ms
+        expect(screen.getByRole('button', { name: 'Save Pipeline Config' })).toBeInTheDocument();
+        expect(screen.queryByText('Saved!')).not.toBeInTheDocument();
+      } finally {
+        setTimeoutSpy.mockRestore();
+        clearTimeoutSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
     it('uses savePipelineConfig with default config values when unchanged', async () => {
       renderComponent();
 
