@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync, existsSync, appendFileSync, unlinkSync, rm
 import path from 'path';
 import { processManager } from './process-manager';
 import { readContainerConfig, containerManager, hostToContainerPath, checkDockerAvailable } from './container-manager';
-import { getDockerEngineProblem } from './container-engine';
+import { getDockerEngineProblem, dockerProbeInFlight } from './container-engine';
 import { TaskStore } from './task-store';
 import { slugify } from './utils';
 import { assertNotApiProcess } from './process-role';
@@ -442,12 +442,18 @@ export class Orchestrator {
     // Docker is detected immediately on retry (mirrors ensureWorktree's pattern).
     // Emits a container-docker-missing event so the UI can show a dialog prompting
     // the user to start Docker or disable container mode.
-    const containerCfg = readContainerConfig(this.projectRoot);
+    let containerCfg = readContainerConfig(this.projectRoot);
+    const probe = !containerCfg.explicit && dockerProbeInFlight();
+    if (probe) {
+      // Without a container.json the answer is Docker's to give: wait rather than run on the host.
+      await probe;
+      containerCfg = readContainerConfig(this.projectRoot);
+    }
     if (containerCfg.enabled) {
       if (!(await checkDockerAvailable()) && !(await checkDockerAvailable({ force: true }))) {
         // Running but serving Windows containers: starting Docker would not help, say what would.
         if (getDockerEngineProblem() === 'windows') throw new ContainerEngineUnsupportedError(this.projectRoot);
-        processManager.emit('container-docker-missing', { projectRoot: this.projectRoot });
+        processManager.emit('container-docker-missing', { projectRoot: this.projectRoot, unresponsive: getDockerEngineProblem() === 'unresponsive' });
         throw new ContainerDockerMissingError(this.projectRoot);
       }
     }
@@ -744,7 +750,7 @@ export class Orchestrator {
       if (containerCfg.enabled) {
         if (!(await checkDockerAvailable()) && !(await checkDockerAvailable({ force: true }))) {
           if (getDockerEngineProblem() === 'windows') throw new ContainerEngineUnsupportedError(this.projectRoot);
-          processManager.emit('container-docker-missing', { projectRoot: this.projectRoot });
+          processManager.emit('container-docker-missing', { projectRoot: this.projectRoot, unresponsive: getDockerEngineProblem() === 'unresponsive' });
           throw new ContainerDockerMissingError(this.projectRoot);
         }
         await this._requireValidContainer();

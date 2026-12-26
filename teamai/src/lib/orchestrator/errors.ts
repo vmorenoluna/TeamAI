@@ -1,5 +1,7 @@
 /**\n * Structured error types for orchestrator pipeline failures (T14).\n *\n * Replaces plain `new Error(...)` throws with typed errors that carry\n * machine-readable `code` properties.  Message strings are preserved\n * verbatim so existing test assertions (`rejects.toThrow('...')`) and\n * log output remain compatible.\n *\n * Usage:\n *   throw new TaskStateError('Task abc not found', 'TASK_NOT_FOUND');\n *\n * Catch sites can discriminate:\n *   if (err instanceof TaskStateError) { ... }\n *   if (err instanceof RateLimitError) { ... }  // existing, in rate-limit.ts\n */
 
+import { dockerUnavailableMessage } from '../container-engine';
+
 // ── Base class ─────────────────────────────────────────────────────────────
 
 /**\n * Base class for all orchestrator errors.\n * Carries a machine-readable `code` for programmatic handling.\n */
@@ -95,8 +97,9 @@ export class SessionExitedError extends OrchestratorError {
 /** Thrown when container mode is enabled but Docker is not available. */
 export class ContainerDockerMissingError extends OrchestratorError {
   constructor(projectRoot: string) {
+    const { problem, remedy } = dockerUnavailableMessage();
     super(
-      `Container mode is enabled for ${projectRoot} but Docker is not running. Start Docker Desktop and try again, or disable container mode in Settings.`,
+      `Container mode is enabled for ${projectRoot} but ${problem}. ${remedy} and try again, or disable container mode in Settings.`,
       'CONTAINER_DOCKER_MISSING',
     );
     this.name = 'ContainerDockerMissingError';

@@ -38,6 +38,7 @@ describe('ws relay', () => {
     ['container-log', { message: 'hi' }, { type: 'container-log', projectRoot: '/proj/a', message: 'hi' }],
     ['container-validation', { step: { n: 1 } }, { type: 'container-validation', projectRoot: '/proj/a', step: { n: 1 } }],
     ['container-docker-missing', {}, { type: 'container-docker-missing', projectRoot: '/proj/a' }],
+    ['container-docker-missing', { unresponsive: true }, { type: 'container-docker-missing', projectRoot: '/proj/a', unresponsive: true }],
     ['container-validation-failed', { message: 'bad' }, { type: 'container-validation-failed', projectRoot: '/proj/a', message: 'bad' }],
     ['agent-event', { sessionId: 's', taskId: 't', event: { k: 1 } }, { sessionId: 's', taskId: 't', event: { k: 1 } }],
   ];

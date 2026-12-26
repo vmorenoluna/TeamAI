@@ -44,7 +44,8 @@ import {
   readContainerConfig,
   _resetDockerAvailableCache,
 } from '../../src/lib/container-manager';
-import { getDockerEngineProblem } from '../../src/lib/container-engine';
+import { getDockerEngineProblem, dockerUnavailableMessage, DOCKER_COMMAND_TIMEOUT_MS } from '../../src/lib/container-engine';
+import { ContainerDockerMissingError } from '../../src/lib/orchestrator/errors';
 
 // ── Helpers ──
 
@@ -126,15 +127,75 @@ describe('AC2: checkDockerAvailable does not block the event loop', () => {
   });
 });
 
+// ── Slow engines ──
+
+/** A `docker info` that answers after `latencyMs`, killed like execFile does if the caller's timeout is shorter. */
+function dockerAnswersAfter(latencyMs: number) {
+  mockExecFile.mockImplementation((_f: string, _a: string[], opts: { timeout?: number }, cb: ExecCallback) => {
+    const timeout = opts.timeout ?? Infinity;
+    if (timeout < latencyMs) setTimeout(() => cb(Object.assign(new Error('Command failed'), { killed: true }), '', ''), timeout);
+    else setTimeout(() => cb(null, 'linux', ''), latencyMs);
+  });
+}
+
+describe('a slow Docker engine', () => {
+  async function probe(latencyMs: number) {
+    vi.useFakeTimers();
+    dockerAnswersAfter(latencyMs);
+    const result = checkDockerAvailable();
+    await vi.advanceTimersByTimeAsync(Math.min(latencyMs, DOCKER_COMMAND_TIMEOUT_MS));
+    return result;
+  }
+
+  it('is available when it answers after 27s', async () => {
+    expect(await probe(27_000)).toBe(true);
+    expect(getDockerEngineProblem()).toBeNull();
+  });
+
+  it('is unresponsive, not "not running", when the probe times out', async () => {
+    expect(await probe(10 * 60_000)).toBe(false);
+    expect(getDockerEngineProblem()).toBe('unresponsive');
+    expect(new ContainerDockerMissingError('/proj').message).toContain('Docker did not answer within 60s');
+    expect(new ContainerDockerMissingError('/proj').message).not.toContain('not running');
+  });
+
+  it('is "not running" when the command fails on its own', async () => {
+    dockerReplies({ info: new Error('failed to connect to the docker API') });
+    expect(await checkDockerAvailable()).toBe(false);
+    expect(getDockerEngineProblem()).toBeNull();
+    expect(dockerUnavailableMessage().problem).toBe('Docker is not running');
+  });
+
+  it('is no longer unresponsive once it answers', async () => {
+    await probe(10 * 60_000);
+    dockerReplies({ info: 'linux' });
+    vi.useRealTimers();
+    expect(await checkDockerAvailable({ force: true })).toBe(true);
+    expect(getDockerEngineProblem()).toBeNull();
+  });
+
+  it('gets the same allowance for every other docker query', async () => {
+    dockerReplies({ ps: 'cont-1', inspect: '[]' });
+    const manager = new ContainerManager();
+    await manager.getState('/proj');
+    await manager.getRunningContainer('/proj');
+
+    expect(mockExecFile.mock.calls.length).toBeGreaterThanOrEqual(3);
+    for (const call of mockExecFile.mock.calls) {
+      expect((call[2] as { timeout: number }).timeout).toBe(DOCKER_COMMAND_TIMEOUT_MS);
+    }
+  });
+});
+
 // ── AC3–AC8 ──
 
 describe('checkDockerAvailable cache semantics', () => {
-  it('AC3: failed docker info resolves false (never rejects), with a 2000ms timeout', async () => {
+  it('AC3: failed docker info resolves false (never rejects), with the Docker command timeout', async () => {
     dockerReplies({ info: new Error('boom') });
     await expect(checkDockerAvailable()).resolves.toBe(false);
     const opts = mockExecFile.mock.calls[0][2] as { timeout: number };
     expect(mockExecFile.mock.calls[0][1]).toEqual(['info', '--format', '{{.OSType}}']);
-    expect(opts.timeout).toBe(2000);
+    expect(opts.timeout).toBe(DOCKER_COMMAND_TIMEOUT_MS);
     expect(mockLogWarn).toHaveBeenCalledWith('container', 'docker info check failed', expect.any(Error));
   });
 
@@ -279,10 +340,10 @@ describe('ContainerManager async behaviour', () => {
     cm = new ContainerManager();
   });
 
-  it('AC9: getState maps docker ps -a output with a 10000ms timeout', async () => {
+  it('AC9: getState maps docker ps -a output with the Docker command timeout', async () => {
     dockerReplies({ ps: 'Up 2 hours\n' });
     expect(await cm.getState('/proj')).toBe('running');
-    expect((mockExecFile.mock.calls[0][2] as { timeout: number }).timeout).toBe(10000);
+    expect((mockExecFile.mock.calls[0][2] as { timeout: number }).timeout).toBe(DOCKER_COMMAND_TIMEOUT_MS);
     expect(mockExecFile.mock.calls[0][1]).toEqual(expect.arrayContaining(['ps', '-a']));
 
     dockerReplies({ ps: 'Exited (0) 5 minutes ago\n' });
@@ -365,7 +426,7 @@ describe('ContainerManager async behaviour', () => {
     expect(execCalls('trust')).toHaveLength(1);
   });
 
-  it('AC14: a trust failure rejects, leaves the record stopped, emits stopped, and uses a 10000ms timeout', async () => {
+  it('AC14: a trust failure rejects, leaves the record stopped, emits stopped, and uses the Docker command timeout', async () => {
     const proc = createProc();
     mockCrossSpawn.mockReturnValue(proc);
     dockerReplies({ ps: '', 'exec-version': 'v1\n', 'exec-trust': new Error('permission denied') });
@@ -378,7 +439,7 @@ describe('ContainerManager async behaviour', () => {
     await assertion;
     expect((cm as any).records.get('/proj').state).toBe('stopped');
     expect(states).toContain('stopped');
-    expect((execCalls('trust')[0][2] as { timeout: number }).timeout).toBe(10000);
+    expect((execCalls('trust')[0][2] as { timeout: number }).timeout).toBe(DOCKER_COMMAND_TIMEOUT_MS);
   });
 
   it('AC15: trust of an adopted container is retried on the second ensureContainer', async () => {
@@ -421,7 +482,7 @@ describe('ContainerManager async behaviour', () => {
     succeedDevcontainerUp(proc);
     await expect(result).resolves.toMatchObject({ containerId: 'cont-new' });
     expect(mockLogWarn).toHaveBeenCalledWith('container', expect.stringContaining('Failed to check claude-code version'), expect.any(Error));
-    expect((execCalls('version')[0][2] as { timeout: number }).timeout).toBe(5000);
+    expect((execCalls('version')[0][2] as { timeout: number }).timeout).toBe(DOCKER_COMMAND_TIMEOUT_MS);
     expect(logs.some(m => m.includes('claude-code'))).toBe(false);
   });
 });

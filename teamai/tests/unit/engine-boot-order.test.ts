@@ -26,8 +26,8 @@ function makeSteps(order: string[], overrides: Partial<Record<keyof EngineBootSt
 }
 
 const FULL_ORDER = [
-  'checkDockerAvailable', 'syncDefaults', 'recoveryScan', 'sendReady', 'autoResume',
-  'sweepWorktrees', 'restoreAutoMode', 'startRoleRefinementWatcher', 'startSweepInterval', 'listenContainerState',
+  'checkDockerAvailable', 'syncDefaults', 'recoveryScan', 'sendReady', 'listenContainerState', 'autoResume',
+  'sweepWorktrees', 'restoreAutoMode', 'startRoleRefinementWatcher', 'startSweepInterval',
 ];
 
 describe('runEngineBoot (AC20)', () => {
@@ -41,6 +41,20 @@ describe('runEngineBoot (AC20)', () => {
     const order: string[] = [];
     await runEngineBoot(makeSteps(order, {}, 0));
     expect(order).toEqual(FULL_ORDER.filter(s => s !== 'autoResume'));
+  });
+
+  it('sends ready while Docker has not answered, and holds back the steps that need the answer', async () => {
+    const order: string[] = [];
+    let answer: () => void = () => {};
+    const booted = runEngineBoot(makeSteps(order, {
+      checkDockerAvailable: () => new Promise<void>(resolve => { answer = resolve; }),
+    }));
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(order).toEqual(FULL_ORDER.slice(0, FULL_ORDER.indexOf('autoResume')));
+    answer();
+    await booted;
+    expect(order).toEqual(FULL_ORDER);
   });
 
   it('continues after a throwing step', async () => {

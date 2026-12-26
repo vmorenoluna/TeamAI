@@ -123,7 +123,11 @@ export interface EngineBootSteps {
   listenContainerState: () => void;
 }
 
-/** Runs the steps in order; a step that throws is logged and the rest still run. */
+/**
+ * Runs the steps in order; a step that throws is logged and the rest still run.
+ * The Docker probe is only started here: a slow engine must not delay `ready`,
+ * so just the steps that act on its answer wait for it.
+ */
 export async function runEngineBoot(steps: EngineBootSteps): Promise<void> {
   const run = async (label: string, fn: () => unknown) => {
     try {
@@ -133,21 +137,22 @@ export async function runEngineBoot(steps: EngineBootSteps): Promise<void> {
     }
   };
   let interrupted = 0;
-  await run('checkDockerAvailable', steps.checkDockerAvailable);
+  const dockerProbe = run('checkDockerAvailable', steps.checkDockerAvailable);
   await run('syncDefaults', steps.syncDefaults);
   await run('recoveryScan', () => { interrupted = steps.recoveryScan().interruptedTasks; });
   await run('ready', steps.sendReady);
+  await run('listenContainerState', steps.listenContainerState);
+  await dockerProbe;
   if (interrupted > 0) void run('autoResume', steps.autoResume); // not awaited: must not delay later steps
   await run('sweepWorktrees', steps.sweepWorktrees);
   await run('restoreAutoMode', steps.restoreAutoMode);
   await run('startRoleRefinementWatcher', steps.startRoleRefinementWatcher);
   await run('startSweepInterval', steps.startSweepInterval);
-  await run('listenContainerState', steps.listenContainerState);
 }
 
 export function createDefaultBootSteps(send: Send): EngineBootSteps {
   return {
-    // Warm the Docker availability cache so the first sync readContainerConfig() sees the real value
+    // Warm the Docker availability cache for the sync readContainerConfig()
     checkDockerAvailable,
     // Commands are the pipeline's orchestration contract and must match the
     // shipped defaults before any session runs (auto-resume below can spawn
