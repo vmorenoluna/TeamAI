@@ -3,10 +3,10 @@
 import { revalidatePath } from 'next/cache';
 import { getActiveProjectPath } from './projects';
 import {
-  getRoleRefinementConfig,
-  listSuggestions,
-  getSuggestion,
-  suggestionsForTask,
+  getRoleRefinementConfigAsync,
+  listSuggestionsAsync,
+  getSuggestionAsync,
+  suggestionsForTaskAsync,
   type RoleRefinementConfig,
   type RoleRefinementSuggestion,
 } from '@/lib/role-refinement';
@@ -28,7 +28,7 @@ export async function analyzeFailedTask(taskId: string, operationId?: string): P
 
 export async function getRoleRefinementConfigAction(): Promise<RoleRefinementConfig> {
   const projectPath = await getActiveProjectPath();
-  return getRoleRefinementConfig(projectPath);
+  return getRoleRefinementConfigAsync(projectPath);
 }
 
 export async function setRoleRefinementConfigAction(cfg: RoleRefinementConfig): Promise<void> {
@@ -40,17 +40,17 @@ export async function setRoleRefinementConfigAction(cfg: RoleRefinementConfig): 
 
 export async function getRefinementSuggestions(): Promise<RoleRefinementSuggestion[]> {
   const projectPath = await getActiveProjectPath();
-  return listSuggestions(projectPath);
+  return listSuggestionsAsync(projectPath);
 }
 
 export async function getSuggestionsForTask(taskId: string): Promise<RoleRefinementSuggestion[]> {
   const projectPath = await getActiveProjectPath();
-  return suggestionsForTask(projectPath, taskId);
+  return suggestionsForTaskAsync(projectPath, taskId);
 }
 
 export async function getSuggestionById(id: string): Promise<RoleRefinementSuggestion | null> {
   const projectPath = await getActiveProjectPath();
-  return getSuggestion(projectPath, id);
+  return getSuggestionAsync(projectPath, id);
 }
 
 export async function applyRefinementAction(
