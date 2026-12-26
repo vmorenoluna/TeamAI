@@ -9,6 +9,7 @@ import { containerManager, readContainerConfig, readContainerRemoteUser, hostToC
 import { getToolPath } from './tool-checker';
 import { log, warn } from './logger';
 import { assertNotApiProcess } from './process-role';
+import { killWindowsProcessTree } from './process-tree';
 import { ChildRegistry } from '../engine/child-registry';
 import { readCommandTemplate } from './command-templates';
 
@@ -126,6 +127,8 @@ export interface AgentSession {
    * handling (e.g. stall-recovery retry) ever ran under Docker.
    */
   wasExplicitlyKilled?: boolean;
+  /** True once a Windows process-tree kill has been issued for this session (at most one). */
+  treeKillIssued?: boolean;
   /**
    * Per-session EventEmitter scoped to this session only.
    * Used by {@link waitForCompletion} to avoid piling listeners
@@ -455,16 +458,47 @@ export class ProcessManager extends EventEmitter {
       session.wasExplicitlyKilled = true;
       if (reason) session.killReason = reason;
       if (stallKind) session.stallKind = stallKind;
-      session.process.kill('SIGTERM');
+      session.status = session.status === 'error' ? 'error' : 'done';
       // SIGKILL fallback after a grace period if the process ignores SIGTERM
-      // Use exitCode instead of process.killed (killed is set synchronously by SIGTERM above)
+      // Use exitCode instead of process.killed (killed is set synchronously by SIGTERM below)
       setTimeout(() => {
-        const s = this.sessions.get(sessionId);
-        if (s && s.process.exitCode === null) {
-          s.process.kill('SIGKILL');
+        try {
+          const s = this.sessions.get(sessionId);
+          if (s && s.process.exitCode === null) {
+            s.process.kill('SIGKILL');
+          }
+        } catch (err) {
+          warn('process-manager', `SIGKILL fallback for session ${sessionId} failed`, err);
         }
       }, 5_000);
-      session.status = session.status === 'error' ? 'error' : 'done';
+      const proc = session.process;
+      const alive = proc.exitCode === null && proc.signalCode === null;
+      try {
+        if (process.platform === 'win32') {
+          // process.kill only ends the direct child on Windows, so its tool
+          // subprocesses would leak. Kill the whole tree first (taskkill /t needs
+          // the root still alive), then SIGTERM once it settles.
+          const pid = proc.pid;
+          if (alive && pid !== undefined && !session.treeKillIssued) {
+            session.treeKillIssued = true;
+            void killWindowsProcessTree(pid).then(() => {
+              try {
+                if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGTERM');
+              } catch (err) {
+                warn('process-manager', `SIGTERM for session ${sessionId} failed`, err);
+              }
+            });
+          }
+        } else {
+          // POSIX needs no tree/group kill: the native CLI reaps its own foreground
+          // and run_in_background tool processes on SIGTERM, tool shells run in
+          // their own process group so a group kill would not reach them anyway,
+          // and deliberately detached wakeup jobs (`nohup ... & disown`) must survive.
+          proc.kill('SIGTERM');
+        }
+      } catch (err) {
+        warn('process-manager', `Failed to kill session ${sessionId}`, err);
+      }
     }
   }
 

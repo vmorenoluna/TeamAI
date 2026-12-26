@@ -116,7 +116,7 @@ TeamAI runs as two Node processes (ADR 011, `teamai/adr/011-engine-child-process
 ### ProcessManager (`src/lib/process-manager.ts`)
 Core engine. Extends `EventEmitter` and manages a `Map<string, AgentSession>`. Each session spawns a `claude -p --input-format stream-json --output-format stream-json` subprocess with piped stdio. Output is buffered and parsed line-by-line as NDJSON, then re-emitted as typed events (`event`, `error`, `exit`).
 
-Key methods: `createSession(taskId, role, cwd)`, `writeToSession(id, data)`, `terminateSession(id)` (SIGTERM).
+Key methods: `createSession(taskId, role, cwd)`, `writeToSession(id, data)`, `killSession(id)` (SIGTERM, then SIGKILL after 5 s). On Windows, `killSession` ends the session's whole process tree (`taskkill /t /f`); on POSIX it only sends SIGTERM, because the CLI ends its own tool processes and detached wakeup jobs must survive.
 
 The `processManager` singleton exists only in the engine process; the API server never sees a session object. Agent output reaches the UI as forwarded `agent-event` / `agent-error` events carrying the session's task and project.
 

@@ -44,10 +44,15 @@ function makeTempDir(prefix: string): string {
 }
 
 /** A `claude` stub on PATH: exits 1 at once, or (hold) stays alive until killed. */
-function makeStubDir(hold: boolean): string {
+function makeStubDir(hold: boolean, detached = false): string {
   const dir = makeTempDir('teamai-ipc-stub-');
   if (process.platform === 'win32') {
-    writeFileSync(join(dir, 'claude.cmd'), hold ? '@echo off\r\nping -n 120 127.0.0.1 >nul\r\n' : '@echo off\r\nexit /b 1\r\n');
+    // detached: also starts a ping (127.0.0.2) whose parent chain is broken (the intermediate cmd exits at once)
+    const detachedLine = detached ? 'start "" /b cmd /c "start "" /b ping -n 120 127.0.0.2 >nul"\r\n' : '';
+    writeFileSync(
+      join(dir, 'claude.cmd'),
+      hold ? `@echo off\r\n${detachedLine}ping -n 120 127.0.0.1 >nul\r\n` : '@echo off\r\nexit /b 1\r\n',
+    );
   } else {
     const stub = join(dir, 'claude');
     writeFileSync(stub, hold ? '#!/bin/sh\nexec sleep 120\n' : '#!/bin/sh\nexit 1\n');
@@ -85,13 +90,63 @@ interface EngineEnv {
   configDir: string;
 }
 
-function makeEngineEnv(hold = false): EngineEnv {
+interface WinProcess {
+  pid: number;
+  parentPid: number;
+  name: string;
+  commandLine: string;
+  /** ISO-8601 creation time; together with the pid it identifies a process despite pid reuse. */
+  created: string;
+}
+
+/** Snapshot of all Windows processes through PowerShell (Win32_Process). */
+function listWinProcesses(): WinProcess[] {
+  const script =
+    "$p = Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; parentPid = [int]$_.ParentProcessId; name = [string]$_.Name; commandLine = [string]$_.CommandLine; created = $_.CreationDate.ToString('o') } }; ConvertTo-Json -InputObject @($p) -Compress";
+  const out = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 });
+  if (out.status !== 0) throw new Error(`powershell process listing failed: ${out.stderr}`);
+  return JSON.parse(out.stdout) as WinProcess[];
+}
+
+/** All descendants of `rootPid`, walking ParentProcessId (a child must not predate its parent: pid reuse guard). */
+function winDescendants(all: WinProcess[], rootPid: number): WinProcess[] {
+  const root = all.find(p => p.pid === rootPid);
+  const found: WinProcess[] = [];
+  const queue: WinProcess[] = root ? [root] : [];
+  while (queue.length > 0) {
+    const parent = queue.shift()!;
+    for (const p of all) {
+      if (p.parentPid === parent.pid && p.created >= parent.created && !found.some(f => f.pid === p.pid)) {
+        found.push(p);
+        queue.push(p);
+      }
+    }
+  }
+  return found;
+}
+
+function isWinAlive(all: WinProcess[], proc: WinProcess): boolean {
+  return all.some(p => p.pid === proc.pid && p.created === proc.created);
+}
+
+/** Resolves with the first non-undefined result of `probe`, re-checking every 250 ms until the timeout. */
+async function waitUntil<T>(what: string, probe: () => T | undefined, timeoutMs = WAIT_MS): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = probe();
+    if (value !== undefined) return value;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise(r => setTimeout(r, 250));
+  }
+}
+
+function makeEngineEnv(hold = false, detached = false): EngineEnv {
   const configDir = makeTempDir('teamai-ipc-config-');
   const port = uniquePort();
   const env: Record<string, string> = {
     TEAMAI_CONFIG_DIR: configDir,
     PORT: port,
-    PATH: `${makeStubDir(hold)}${delimiter}${process.env.PATH ?? ''}`,
+    PATH: `${makeStubDir(hold, detached)}${delimiter}${process.env.PATH ?? ''}`,
   };
   return { env, port, configDir };
 }
@@ -346,9 +401,6 @@ describe('engine IPC (real forked engine)', () => {
     expect(terminal.pid).toBeGreaterThan(0);
     expect(existsSync(registryPath(engineEnv.port))).toBe(true);
 
-    // sessions.kill ends only the direct process on Windows; the stub's `ping` child would outlive it
-    // and keep the project dir as its cwd, so end the whole tree first.
-    killPid(agent.pid);
     await engineCall('sessions.kill', [{ sessionId: agentId }]);
     await engineCall('terminals.close', [{ sessionId: terminalId }]);
 
@@ -358,4 +410,64 @@ describe('engine IPC (real forked engine)', () => {
     );
     expect(remaining).toEqual([]);
   }, 60_000);
+
+  it.skipIf(process.platform !== 'win32')('AC8: sessions.kill ends the tool child of the session on Windows', async () => {
+    const engineEnv = makeEngineEnv(true);
+    const projectPath = await createRegisteredProject(engineEnv.configDir);
+    launchEngine(engineEnv);
+
+    const agentId = await engineCall<string>('sessions.create', [
+      { projectPath, taskId: 'ipc-tree-agent', role: 'general', cwd: projectPath },
+    ]);
+    const listed = await waitForRegistry(engineEnv.port, (entries) => entries.some(e => e.sessionId === agentId));
+    const agent = listed.find(e => e.sessionId === agentId)!;
+
+    const descendants = await waitUntil('a PING.EXE descendant of the session', () => {
+      const found = winDescendants(listWinProcesses(), agent.pid);
+      return found.some(p => p.name.toLowerCase() === 'ping.exe') ? found : undefined;
+    });
+
+    await engineCall('sessions.kill', [{ sessionId: agentId }]);
+
+    await waitUntil('all session descendants to be gone', () => {
+      const all = listWinProcesses();
+      return descendants.some(d => isWinAlive(all, d)) ? undefined : true;
+    }, 10_000);
+  }, 60_000);
+
+  it.skipIf(process.platform !== 'win32')('AC9: sessions.kill leaves a detached job (broken parent chain) running on Windows', async () => {
+    const engineEnv = makeEngineEnv(true, true);
+    const projectPath = await createRegisteredProject(engineEnv.configDir);
+    launchEngine(engineEnv);
+
+    const agentId = await engineCall<string>('sessions.create', [
+      { projectPath, taskId: 'ipc-detached-agent', role: 'general', cwd: projectPath },
+    ]);
+    const listed = await waitForRegistry(engineEnv.port, (entries) => entries.some(e => e.sessionId === agentId));
+    const agent = listed.find(e => e.sessionId === agentId)!;
+
+    // The detached ping exists and its parent (the intermediate cmd) has exited
+    const detached = await waitUntil('the detached 127.0.0.2 ping with a dead parent', () => {
+      const all = listWinProcesses();
+      const ping = all.find(p => p.name.toLowerCase() === 'ping.exe' && p.commandLine.includes('127.0.0.2'));
+      if (!ping || all.some(p => p.pid === ping.parentPid && p.created <= ping.created)) return undefined;
+      return ping;
+    });
+
+    try {
+      const attached = await waitUntil('the attached 127.0.0.1 ping', () => {
+        const found = winDescendants(listWinProcesses(), agent.pid).find(p => p.commandLine.includes('127.0.0.1'));
+        return found;
+      });
+
+      await engineCall('sessions.kill', [{ sessionId: agentId }]);
+      await new Promise(r => setTimeout(r, 3_000));
+
+      const all = listWinProcesses();
+      expect(isWinAlive(all, detached)).toBe(true);
+      expect(isWinAlive(all, attached)).toBe(false);
+    } finally {
+      killPid(detached.pid); // so afterEach can remove the temp dirs
+    }
+  }, 90_000);
 });
