@@ -39,7 +39,7 @@ import { readNoChangeClaim } from './no-change-claims';
 import { dockerUnavailableMessage } from '../container-engine';
 import {
   listPendingScopeReports, readScopeRejections, writeScopeReport, runScopeArbitration, integrateHeldSubtasks,
-  writeScopeBudgetFailReport, readScopeDeferral, recordScopeDeferral, clearScopeDeferral, type ScopeArbitrationDeps,
+  writeScopeBudgetFailReport, formatScopeBudgetExhaustedLine, readScopeDeferral, recordScopeDeferral, clearScopeDeferral, type ScopeArbitrationDeps,
 } from './scope-arbitration';
 
 export interface ImplementPipeline extends TaskPipeline {
@@ -2868,9 +2868,7 @@ export async function runImplement(
     arbitrationStarted = outcome.actionStarted;
     if (outcome.status === 'exhausted') {
       writeScopeBudgetFailReport(pipeline.specPath, outcome);
-      logToOutput(pipeline.specPath,
-        '\n[SCOPE-BUDGET] Scope arbitration ' + outcome.budget + ' budget exhausted for subtask(s) ' +
-        outcome.subtaskIds.join(', ') + ' — advancing to failed\n');
+      logToOutput(pipeline.specPath, formatScopeBudgetExhaustedLine(outcome, pipeline.specPath));
       deps.writeCompletionSummary(pipeline, 'implement-failure');
       deps.advancePhase(pipeline, 'failed');
       return;
