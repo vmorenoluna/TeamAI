@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useTransition } from 'react';
+import { useEffect, useState, useTransition } from 'react';
 import { savePipelineConfig } from '@/app/actions/pipeline';
 import type { PipelineConfig } from '@/app/actions/pipeline';
 import { formatActionError } from '@/lib/error-format';
@@ -32,6 +32,14 @@ export function PipelineConfigEditor({ config }: { config: PipelineConfig }) {
   const [error, setError] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
 
+  // Revert "Saved!" after 2 s. Keyed on `saved` so a repeat save while it shows creates no
+  // second timer, and the cleanup cancels it on unmount.
+  useEffect(() => {
+    if (!saved) return;
+    const t = setTimeout(() => setSaved(false), 2000);
+    return () => clearTimeout(t);
+  }, [saved]);
+
   function handleSave() {
     setError(null);
     if (maxQaRounds < maxQa) {
@@ -46,7 +54,6 @@ export function PipelineConfigEditor({ config }: { config: PipelineConfig }) {
       try {
         await savePipelineConfig({ maxQaAttempts: maxQa, maxQaRounds, maxScopeStall, maxScopeReplans, parallelSubtasks: parallel, autoModeMaxParallel: autoParallel, idleStallMinutes: idleStall, toolStallMinutes: toolStall, maxImplementRetries, recordHistoryInGit: recordHistory, includePhasesTrailer: phasesTrailer });
         setSaved(true);
-        setTimeout(() => setSaved(false), 2000);
       } catch (err) {
         setError(formatActionError('save pipeline config', err));
       }
