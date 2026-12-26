@@ -119,8 +119,7 @@ describe('engine task handlers', () => {
     it('snapshots qa_report.json, clears the budget and resumes at the failed phase', async () => {
       const { taskId, taskDir } = seedTask({ phase: 'failed', qaReport: { overall: 'FAIL', criteria: [{ name: 'AC-1', status: 'FAIL' }] } });
       const res = await call('retryTask', { taskId });
-      expect(res.success).toBe(true);
-      expect(res.operationId).toBeTruthy();
+      expect(res).toEqual({ success: true, operationId: expect.any(String) });
       const snapshot = JSON.parse(readFileSync(join(taskDir, 'qa_report_before_failed.json'), 'utf-8'));
       expect(snapshot.criteria[0].name).toBe('AC-1');
       expect(h.clearPipelineStateFile).toHaveBeenCalledWith(expect.stringContaining('.teamai'));
@@ -129,13 +128,15 @@ describe('engine task handlers', () => {
 
     it('does not snapshot when there is no qa_report.json', async () => {
       const { taskId, taskDir } = seedTask({ phase: 'failed' });
-      expect((await call('retryTask', { taskId })).success).toBe(true);
+      const res = await call('retryTask', { taskId });
+      expect(res).toEqual({ success: true, operationId: expect.any(String) });
       expect(existsSync(join(taskDir, 'qa_report_before_failed.json'))).toBe(false);
     });
 
     it('resumes at implement when the chain stopped there', async () => {
       const { taskId } = seedTask({ phase: 'failed', events: ['backlog', 'spec', 'plan', 'implement', 'failed'] });
-      await call('retryTask', { taskId });
+      const res = await call('retryTask', { taskId });
+      expect(res).toEqual({ success: true, operationId: expect.any(String) });
       expect(h.moveTaskToPhase).toHaveBeenCalledWith(taskId, 'implement');
     });
 
@@ -145,7 +146,8 @@ describe('engine task handlers', () => {
         extra: { failureReason: 'qa-attempts-exhausted' },
         qaReport: { overall: 'FAIL', criteria: [], spec_concerns: [{ criterion: 'AC-4', concern: 'wrong' }] },
       });
-      await call('retryTask', { taskId });
+      const res = await call('retryTask', { taskId });
+      expect(res).toEqual({ success: true, operationId: expect.any(String) });
       expect(h.moveTaskToPhase).toHaveBeenCalledWith(taskId, 'spec');
     });
 
@@ -182,7 +184,7 @@ describe('engine task handlers', () => {
     it('moves to the chosen phase and clears the budget', async () => {
       const { taskId } = seedTask({ phase: 'failed' });
       const res = await call('retryTaskWithOptions', { taskId, phase: 'plan' });
-      expect(res.success).toBe(true);
+      expect(res).toEqual({ success: true, operationId: expect.any(String) });
       expect(h.clearPipelineStateFile).toHaveBeenCalled();
       expect(h.moveTaskToPhase).toHaveBeenCalledWith(taskId, 'plan');
     });
@@ -190,7 +192,8 @@ describe('engine task handlers', () => {
     it('RESUME_AUTO behaves like retryTask', async () => {
       const { taskId } = seedTask({ phase: 'failed' });
       const { RESUME_AUTO } = await import('@/lib/orchestrator/artifacts');
-      await call('retryTaskWithOptions', { taskId, phase: RESUME_AUTO });
+      const res = await call('retryTaskWithOptions', { taskId, phase: RESUME_AUTO });
+      expect(res).toEqual({ success: true, operationId: expect.any(String) });
       expect(h.moveTaskToPhase).toHaveBeenCalledWith(taskId, 'qa-review');
     });
   });

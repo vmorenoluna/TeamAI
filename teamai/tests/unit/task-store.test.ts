@@ -8,7 +8,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { existsSync, readFileSync, writeFileSync, rmSync, mkdirSync } from 'fs';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import { TaskStore, isRetryableError } from '@/lib/task-store';
 import { setupTaskStoreTest, makeTask, type TaskStoreTestEnv } from '../utils/task-store-harness';
 
@@ -240,6 +240,20 @@ describe('TaskStore', () => {
 
     it('throws when the task ID is not found', () => {
       expect(() => store.getDirById('no-such-id')).toThrow('Task directory not found for id no-such-id');
+    });
+
+    it('includes the searched path and indexed count in the not-found message (2 tasks)', () => {
+      createTask('Alpha', 'a');
+      createTask('Beta', 'b');
+      expect(() => store.getDirById('missing')).toThrow(
+        new Error(`Task directory not found for id missing (searched ${resolve(join(root, '.teamai'))}; 2 task(s) indexed)`),
+      );
+    });
+
+    it('reports 0 indexed tasks in the not-found message for an empty store', () => {
+      expect(() => store.getDirById('missing')).toThrow(
+        new Error(`Task directory not found for id missing (searched ${resolve(join(root, '.teamai'))}; 0 task(s) indexed)`),
+      );
     });
   });
 
