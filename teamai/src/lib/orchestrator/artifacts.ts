@@ -53,6 +53,11 @@ export const MAX_REVISION_SNAPSHOTS = 20;
 /** Highest subtask id covered by the per-subtask scope artifact families. */
 export const MAX_SCOPE_ARTIFACT_SUBTASKS = 50;
 
+/** A coder's claim that a subtask needs no change (no-change-claims.ts). */
+export function noChangeClaimFile(subtaskId: number): string {
+  return `no_change-st${subtaskId}.json`;
+}
+
 /** Scope-arbitration artifacts — tied to the plan they were produced for, so cleared wherever plan.json is. */
 export const SCOPE_ARTIFACTS: string[] = [
   ...Array.from({ length: MAX_SCOPE_ARTIFACT_SUBTASKS }, (_, i) => `scope_report-st${i + 1}.json`),
@@ -60,6 +65,8 @@ export const SCOPE_ARTIFACTS: string[] = [
   ...Array.from({ length: MAX_SCOPE_ARTIFACT_SUBTASKS }, (_, i) => `scope_deferred-st${i + 1}.json`),
   'scope_verdicts.json',
   'scope_rejections.json',
+  // Not scope arbitration, but per-subtask and tied to the plan in the same way.
+  ...Array.from({ length: MAX_SCOPE_ARTIFACT_SUBTASKS }, (_, i) => noChangeClaimFile(i + 1)),
 ];
 
 // ── Artifacts to clear per level (cumulative) ─────────────────────────────

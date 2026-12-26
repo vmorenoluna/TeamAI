@@ -309,6 +309,22 @@ exact same command when nothing actually changed still counts as a normal attemp
 Always resolve the spec directory through `$TEAMAI_SPEC_DIR` (the absolute `SPEC_DIR=` in
 your request) — your cwd is the worktree, not the project root.
 
+### When nothing needs to change
+
+The orchestrator rejects a session that leaves a subtask's work untouched: a
+deliverable not re-committed since QA sent it back, or no edit to any of its files.
+If you have checked and it is correct as committed (QA's finding was already fixed,
+was fixed by editing a different file, or does not hold), write
+`no_change-st<ID>.json` to `$TEAMAI_SPEC_DIR`:
+
+```json
+{ "reason": "<what you checked, the evidence, and the commit that already satisfies it>" }
+```
+
+The orchestrator then accepts the committed files and QA verifies your claim against
+the code. A claim that does not hold fails QA. Never use it to skip work, and do not
+make a cosmetic edit or empty commit just to get past the check.
+
 ### When you've root-caused a defect and retrying won't help
 
 If your investigation concludes that this subtask cannot succeed as planned —

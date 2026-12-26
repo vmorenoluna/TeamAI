@@ -24,6 +24,7 @@ import { warn } from '../logger';
 import type { PipelinePhase } from '@/constants/phases';
 import type { TaskPipeline, QaReport, SessionOptsResult } from './types';
 import type { FailureReason } from './qa-feedback';
+import { noChangeClaimsHeader, clearNoChangeClaims } from './no-change-claims';
 import { additionalIssueKey, assessQaProgress, buildQaRoundRecord, qaBudgetExhausted } from './qa-progress';
 
 function additionalIssueKeys(report: QaReport): Set<string> {
@@ -526,6 +527,7 @@ async function runQaReviewRound(
   }) : '';
   const message = renderCommand('qa-review',
     wakeupHeader + humanDirectiveFor(pipeline.specPath, 'qa-reviewer') + backlogHeader +
+    noChangeClaimsHeader(pipeline.specPath) +
     `${agentSpecPath}/spec.md\n\n` +
     `IMPORTANT: Write the QA report to \`${agentSpecPath}/qa_report.json\` (use this exact absolute path, not a relative path).\n` +
     `The working directory is a git worktree — do NOT write to a .teamai/ subdirectory relative to the current directory.`);
@@ -666,6 +668,10 @@ async function runQaReviewRound(
     await deps.executePhase(pipeline);
     return;
   }
+
+  // This is a verdict, so every claim has been judged; a claim must not carry
+  // into the next round and lift the requirement that round sets.
+  clearNoChangeClaims(pipeline.specPath);
 
   // The round cap is global across spec revisions. Check it before
   // spec-concern routing so a task cannot loop through unlimited real

@@ -35,6 +35,7 @@ import type { PipelinePhase } from '@/constants/phases';
 import type { TaskPipeline, QaReport, PlanSubtask, SessionOptsResult } from './types';
 import { ORCHESTRATOR_FAIL_TYPE } from './types';
 import type { FailureReason } from './qa-feedback';
+import { readNoChangeClaim } from './no-change-claims';
 import {
   listPendingScopeReports, readScopeRejections, writeScopeReport, runScopeArbitration, integrateHeldSubtasks,
   writeScopeBudgetFailReport, readScopeDeferral, recordScopeDeferral, clearScopeDeferral, type ScopeArbitrationDeps,
@@ -796,8 +797,9 @@ export async function filesAlreadyChangedOnBranch(
 }
 
 /** The earliest commit time `file` must have to count for `subtask`; null when any commit does. */
-function freshnessFloor(subtask: PlanSubtask, file: string): number | null {
-  return subtask.rework?.files.includes(file) ? subtask.rework.since : null;
+function freshnessFloor(specPath: string, subtask: PlanSubtask, file: string): number | null {
+  if (!subtask.rework?.files.includes(file)) return null;
+  return readNoChangeClaim(specPath, subtask.id) ? null : subtask.rework.since;
 }
 
 /**
@@ -853,7 +855,7 @@ export async function reconcileSubtaskCompletionFromDeliverables(
     let allDone = true;
     for (const f of s.files_to_create) {
       const state = execGitCapture
-        ? await deliverableState(cwd, f, execGitCapture, freshnessFloor(s, f), specPath)
+        ? await deliverableState(cwd, f, execGitCapture, freshnessFloor(specPath, s, f), specPath)
         : (existsSync(path.join(cwd, f)) ? 'ok' : 'missing');
       if (state !== 'ok') { allDone = false; break; }
     }
@@ -988,8 +990,9 @@ export function filterSubtaskCriteria(
 
 /**
  * Prompt header for a subtask whose previous session ended without its
- * `files_to_create` deliverables. Returns '' when it does not apply (QA
- * rework, a wakeup header already present, or no recorded deliverable failure).
+ * `files_to_create` deliverables. Returns '' when it does not apply (a wakeup
+ * header already present, no recorded deliverable failure, or a QA rework of a
+ * subtask that records no requirement).
  *
  * Reads `pipeline.deliverableFailCounts` and `deps.getPipelineConfig().maxImplementRetries`.
  * Mutates nothing, writes and deletes no files.
@@ -1003,9 +1006,18 @@ export function buildDeliverableReverificationHeader(
   hasQaFeedback: boolean,
   wakeupHeader: string,
 ): string {
-  if (hasQaFeedback || wakeupHeader || !pipeline.deliverableFailCounts?.[subtask.id]) return '';
+  if (wakeupHeader || !pipeline.deliverableFailCounts?.[subtask.id]) return '';
   const attemptCount = pipeline.deliverableFailCounts[subtask.id];
   const maxFails = deps.getPipelineConfig().maxImplementRetries;
+  if (hasQaFeedback) {
+    if (!subtask.rework) return '';
+    return '⚠️ REWORK REJECTED AS UNCHANGED (attempt ' + attemptCount + '/' + maxFails + ')\n\n' +
+      'Your previous session left these deliverables missing, uncommitted, or as they\n' +
+      'were before QA sent the subtask back:\n\n' +
+      subtask.rework.files.map(f => '  - ' + f).join('\n') + '\n\n' +
+      'Fix and commit them. If one is correct exactly as committed, say so in\n' +
+      '`no_change-st' + subtask.id + '.json` (see "When nothing needs to change").\n\n';
+  }
   return '⚠️ DELIVERABLE RE-VERIFICATION (attempt ' + attemptCount + '/' + maxFails + ')\n\n' +
     'Your previous session for this subtask ended but the following required\n' +
     'deliverable files were NOT created:\n\n' +
@@ -1516,7 +1528,12 @@ export async function checkSubtaskScope(
         // this session's diff — decides: every assigned file must already
         // differ from the base branch.
         const alreadyOnBranch = await filesAlreadyChangedOnBranch(deps, cwd, subtask.files || []);
-        if (alreadyOnBranch) {
+        const claim = readNoChangeClaim(pipeline.specPath, subtask.id);
+        if (claim) {
+          logToOutput(pipeline.specPath,
+            '\n[VERIFY] Subtask ' + subtask.id + ' made no edit on its no-change claim, for QA to verify — ' + claim.reason + '\n'
+          );
+        } else if (alreadyOnBranch) {
           logToOutput(pipeline.specPath,
             '\n[VERIFY] Subtask ' + subtask.id + ' made no edit this session, but its assigned files are already changed on the branch — accepting\n'
           );
@@ -1848,7 +1865,7 @@ export async function verifySubtaskDeliverables(
   // redo. Demanding that THIS session touched the file made that
   // unsatisfiable and burned the retry cap on correct no-op sessions. The
   // one freshness rule left is the subtask's own `rework` record.
-  const stateOf = (f: string) => deliverableState(cwd, f, deps.execGitCapture, freshnessFloor(subtask, f), pipeline.specPath);
+  const stateOf = (f: string) => deliverableState(cwd, f, deps.execGitCapture, freshnessFloor(pipeline.specPath, subtask, f), pipeline.specPath);
   let skipCompletion = false;
   for (const file of filesToCreate) {
     const state = await stateOf(file);
@@ -1860,7 +1877,13 @@ export async function verifySubtaskDeliverables(
       : 'committed before the subtask was sent back for changes (unchanged by the rework)'
     ) + ' — ' + file + '\n');
   }
-  if (!skipCompletion) return 'ok';
+  if (!skipCompletion) {
+    const claim = subtask.rework && readNoChangeClaim(pipeline.specPath, subtask.id);
+    if (claim) {
+      logToOutput(pipeline.specPath, '\n[VERIFY] Subtask ' + subtask.id + ': deliverables accepted as committed on the coder\'s no-change claim, for QA to verify — ' + claim.reason + '\n');
+    }
+    return 'ok';
+  }
   if (!pipeline.deliverableFailCounts) pipeline.deliverableFailCounts = {};
   const maxFails = deps.getPipelineConfig().maxImplementRetries;
   const count = (pipeline.deliverableFailCounts[subtask.id] || 0) + 1;

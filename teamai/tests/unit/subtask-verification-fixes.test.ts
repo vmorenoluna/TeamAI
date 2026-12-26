@@ -318,6 +318,57 @@ describe('runImplement — no-op subtask detection', () => {
     }
   });
 
+  it('completes that same untouched rework when the session leaves a no-change claim', async () => {
+    writeFileSync(join(project.taskDir, 'plan.json'), JSON.stringify({
+      subtasks: [{
+        id: 15, title: 'Job-level verification', description: 'Gate on a fresh job',
+        files_to_create: ['results/gate-report.txt'], acceptance_criteria: ['All gates pass'],
+        qa_flagged: true, completed: false,
+        rework: { since: Math.floor(Date.now() / 1000), files: ['results/gate-report.txt'] },
+      }],
+    }));
+    writeFileSync(join(project.taskDir, 'qa_feedback.md'), '# QA Feedback\n\nRe-run the job — prior evidence was stale.');
+
+    const worktreeDir = join(project.root, 'worktrees', 'test-task');
+
+    mockExecFileSync.mockImplementation((_cmd: string, args?: string[]) => {
+      if (Array.isArray(args) && args[0] === 'diff') return '';
+      if (Array.isArray(args) && args[0] === 'status') return '';
+      if (Array.isArray(args) && args[0] === 'log') return '1\n'; // last committed long before the QA feedback
+      return 'abc123\n';
+    });
+    writeFileSync(join(project.taskDir, 'no_change-st15.json'), JSON.stringify({ reason: 'the report is already current' }));
+    mockCreateSession.mockResolvedValue('sess-stale-deliverable');
+    const executeSpy = vi.spyOn(orch as AnyOrch, 'executePhase').mockResolvedValue(undefined);
+
+    const pipeline = makePipeline(project.taskId, project.taskDir, {
+      worktreePath: worktreeDir,
+      maxImplementRetries: 3,
+    });
+
+    try {
+      const promise = (orch as AnyOrch).runImplement(pipeline);
+      await vi.waitFor(() => { expect(mockSendMessage).toHaveBeenCalled(); });
+
+      // Deliverable already exists on disk (stale, from a prior round), but
+      // this session's diff stays empty: the coder committed nothing new.
+      // Written here (after worktree setup, mirroring the sibling "committed
+      // this session" test above) so test setup doesn't race the real
+      // worktree-preparation step.
+      mkdirSync(join(worktreeDir, 'results'), { recursive: true });
+      writeFileSync(join(worktreeDir, 'results', 'gate-report.txt'), 'stale evidence from an earlier round');
+
+      fireEvent('event', { sessionId: 'sess-stale-deliverable', event: { type: 'result' } });
+      await vi.advanceTimersByTimeAsync(50);
+      await promise;
+
+      const plan = JSON.parse(readFileSync(join(project.taskDir, 'plan.json'), 'utf-8'));
+      expect(plan.subtasks[0].completed).toBe(true);
+    } finally {
+      executeSpy.mockRestore();
+    }
+  });
+
   it('accepts a first-pass subtask whose deliverable was committed by an EARLIER session — the branch is the source of truth', async () => {
     // Regression: subtask 10 started a detached job; the session limit hit and
     // the work was committed by a prior session. Every later session correctly
