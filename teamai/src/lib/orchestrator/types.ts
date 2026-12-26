@@ -224,6 +224,11 @@ export type SessionOptsResult = {
 /** `QaReport.fail_type` of a failure the orchestrator synthesized rather than QA found. */
 export const ORCHESTRATOR_FAIL_TYPE = 'orchestrator';
 
+/** How one scope-arbitration planner session ended. */
+export type PlannerSessionOutcomeKind =
+  | 'valid' | 'invalid' | 'missing' | 'unparseable'
+  | 'rate-limited' | 'killed' | 'exited-nonzero' | 'session-error';
+
 /** One scope-arbitration round for a subtask (keys are "<subtaskId>:<path>"). */
 export interface ScopeRoundRecord {
   round: number;
@@ -233,4 +238,6 @@ export interface ScopeRoundRecord {
   passed: string[];
   /** Files the planner approved (recorded once the verdict is applied). */
   approved: string[];
+  /** Outcome of the round's last planner session (absent on records persisted before it existed; ignored by progress assessment). */
+  plannerOutcome?: PlannerSessionOutcomeKind;
 }

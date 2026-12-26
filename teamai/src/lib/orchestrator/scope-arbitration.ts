@@ -13,10 +13,10 @@ import path from 'path';
 import { processManager } from '../process-manager';
 import { renderCommand } from '../command-templates';
 import { updateSessionMap, logToOutput } from './helpers';
-import { WorktreeError } from './errors';
+import { WorktreeError, SessionExitedError, SessionKilledError } from './errors';
 import { RateLimitError } from './rate-limit';
 import { ORCHESTRATOR_FAIL_TYPE } from './types';
-import type { TaskPipeline, PlanSubtask, ScopeRoundRecord, SessionOptsResult } from './types';
+import type { TaskPipeline, PlanSubtask, ScopeRoundRecord, SessionOptsResult, PlannerSessionOutcomeKind } from './types';
 import type { AgentSession } from '../process-manager';
 import { assessScopeProgress, buildScopeRoundRecord, scopeBudgetExhausted, scopeFileKey } from './scope-progress';
 
@@ -217,6 +217,33 @@ export interface ScopeExhausted {
   budget: 'stall' | 'rounds';
   subtaskIds: number[];
   files: string[];
+  /** What the planner did: set on every exhausted result of `runScopeArbitration`. */
+  planner?: {
+    /** Outcome kinds of the planner sessions run in this call, in order (empty when the budget was spent on entry). */
+    sessions: PlannerSessionOutcomeKind[];
+    /** Distinct earlier rounds (by `round`) in the action subtasks' history, excluding this call's records. */
+    earlierRounds: number;
+    /** How many of those earlier rounds produced a valid verdict (`plannerOutcome === 'valid'`, or for legacy records `approved.length > 0`). */
+    earlierValidRounds: number;
+  };
+}
+
+export function describePlannerVerdicts(planner: NonNullable<ScopeExhausted['planner']>, specPath: string): string {
+  const head = planner.sessions.length === 0
+    ? 'No planner session ran in this round: the budget was already spent when the round began.'
+    : `The planner never produced a valid verdict in this round: ${planner.sessions.length} session(s) ended ${planner.sessions.join(', ')}.`;
+  const earlier = planner.earlierRounds === 0
+    ? 'There were no earlier scope-arbitration rounds.'
+    : `It produced a valid verdict in ${planner.earlierValidRounds} of ${planner.earlierRounds} earlier round(s).`;
+  return `${head} ${earlier} Planner log: ${path.join(specPath, 'output-scope-replan.log')}`;
+}
+
+/** The `[SCOPE-BUDGET]` line implement.ts logs when the scope budget is exhausted. */
+export function formatScopeBudgetExhaustedLine(outcome: ScopeExhausted, specPath: string): string {
+  return '\n[SCOPE-BUDGET] Scope arbitration ' + outcome.budget + ' budget exhausted for subtask(s) ' +
+    outcome.subtaskIds.join(', ') +
+    (outcome.planner ? ' — ' + describePlannerVerdicts(outcome.planner, specPath) : '') +
+    ' — advancing to failed\n';
 }
 
 /** Write the FAIL `qa_report.json` that explains an exhausted scope-arbitration budget. */
@@ -232,7 +259,8 @@ export function writeScopeBudgetFailReport(specPath: string, exhausted: ScopeExh
       name: 'Scope arbitration budget',
       status: 'FAIL',
       notes: `The ${exhausted.budget} budget (${what}) was exhausted. Subtask(s) ${exhausted.subtaskIds.join(', ')} ` +
-        `keep changing files outside their plan \`files\`: ${exhausted.files.join(', ')}`,
+        `keep changing files outside their plan \`files\`: ${exhausted.files.join(', ')}` +
+        (exhausted.planner ? ' ' + describePlannerVerdicts(exhausted.planner, specPath) : ''),
     }],
   }, null, 2));
 }
@@ -411,19 +439,73 @@ async function buildHeader(deps: ScopeArbitrationDeps, pipeline: ScopePipeline, 
     `Write your verdicts to ${await deps.toAgentPath(path.join(pipeline.specPath, 'scope_verdicts.json'))}\n\n`;
 }
 
-async function runPlannerSession(deps: ScopeArbitrationDeps, pipeline: ScopePipeline, reports: ScopeReport[]): Promise<void> {
+/** What `runPlannerSession` learned about the session beyond "it resolved". */
+interface PlannerSessionResult {
+  /** `subtype` and an excerpt of the last `result` event when it was an error. */
+  errorResult?: { subtype: string; excerpt: string };
+}
+
+function describeErrorResult(event: Record<string, unknown> | undefined): PlannerSessionResult['errorResult'] {
+  if (!event || event.is_error !== true) return undefined;
+  const subtype = typeof event.subtype === 'string' && event.subtype ? event.subtype : 'unknown';
+  let excerpt = '';
+  if (typeof event.result === 'string') {
+    const text = event.result.replace(/\s+/g, ' ').trim();
+    excerpt = text.length > 200 ? text.slice(0, 200) + '…' : text;
+  }
+  return { subtype, excerpt };
+}
+
+async function runPlannerSession(deps: ScopeArbitrationDeps, pipeline: ScopePipeline, reports: ScopeReport[]): Promise<PlannerSessionResult> {
   const logFile = path.join(pipeline.specPath, 'output-scope-replan.log');
   const message = renderCommand('plan-revise',
     await buildHeader(deps, pipeline, reports) +
     'This session writes only scope_verdicts.json — do not edit plan.json or any other file.');
-  const sessionId = await processManager.createSession(deps.sessionOpts('planner', deps.projectRoot, pipeline.taskId, logFile));
-  updateSessionMap(pipeline.specPath, 'scope-replan', sessionId);
-  processManager.sendMessage(sessionId, message);
+  let sessionId: string | undefined;
+  let lastResult: Record<string, unknown> | undefined;
+  let emitter: { off?: (e: string, l: (...a: never[]) => void) => unknown; on: (e: string, l: (...a: never[]) => void) => unknown } | undefined;
+  const onEvent = (payload: { sessionId?: string; event?: Record<string, unknown> }) => {
+    if (payload?.sessionId === sessionId && payload.event?.type === 'result') lastResult = payload.event;
+  };
   try {
+    sessionId = await processManager.createSession(deps.sessionOpts('planner', deps.projectRoot, pipeline.taskId, logFile));
+    updateSessionMap(pipeline.specPath, 'scope-replan', sessionId);
+    if (typeof processManager.getSessionEmitter === 'function') {
+      emitter = processManager.getSessionEmitter(sessionId) as typeof emitter;
+      emitter?.on('event', onEvent as never);
+    }
+    processManager.sendMessage(sessionId, message);
     await deps.waitForCompletion(sessionId);
+    return { errorResult: describeErrorResult(lastResult) };
   } finally {
-    processManager.killSession(sessionId);
+    try { emitter?.off?.('event', onEvent as never); } catch { /* best-effort */ }
+    if (sessionId !== undefined) processManager.killSession(sessionId);
   }
+}
+
+function plannerOutcomeText(
+  kind: PlannerSessionOutcomeKind, err: unknown, problems: string[],
+): string {
+  switch (kind) {
+    case 'valid': return 'produced a valid scope_verdicts.json';
+    case 'invalid': return `produced scope_verdicts.json, but it is invalid: ${problems.join('; ')}`;
+    case 'missing': return 'wrote no scope_verdicts.json — the session completed without writing it';
+    case 'unparseable': return 'wrote a scope_verdicts.json that is not parseable or has no verdicts array';
+    case 'rate-limited': return `wrote no scope_verdicts.json — usage or rate limit reached (resets ${new Date((err as RateLimitError).resetsAt * 1000).toISOString()})`;
+    case 'killed': {
+      const k = err as SessionKilledError;
+      return `wrote no scope_verdicts.json — the session was killed (signal ${k.signal}${k.reason === 'stalled' ? `, stall detector: ${k.stallKind ?? 'unknown'}` : ''})`;
+    }
+    case 'exited-nonzero': return `wrote no scope_verdicts.json — the session exited with code ${(err as SessionExitedError).exitCode}`;
+    case 'session-error': return `wrote no scope_verdicts.json — the session failed: ${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+function classifyPlannerError(err: unknown): PlannerSessionOutcomeKind {
+  if (err instanceof RateLimitError) return 'rate-limited';
+  if (err instanceof SessionKilledError) return 'killed';
+  if (err instanceof SessionExitedError) return 'exited-nonzero';
+  return 'session-error';
 }
 
 function budgetCheck(
@@ -476,6 +558,20 @@ export async function runScopeArbitration(
       `${assessment.progress ? 'progress' : 'no progress'} (${assessment.reason}); stall ${stall}/${cfg.maxScopeStall}\n`);
   }
 
+  // Planner history for an exhausted result: earlier rounds exclude this call's own records.
+  const earlierRoundRecords = new Map<number, ScopeRoundRecord[]>();
+  for (const id of actionIds) {
+    for (const rec of pipeline.scopeRoundHistory[id] ?? []) {
+      if (rec === records[id]) continue;
+      earlierRoundRecords.set(rec.round, [...(earlierRoundRecords.get(rec.round) ?? []), rec]);
+    }
+  }
+  const earlierValidRounds = [...earlierRoundRecords.values()].filter(recs =>
+    recs.some(r => (r.plannerOutcome !== undefined ? r.plannerOutcome === 'valid' : r.approved.length > 0))).length;
+  const sessionKinds: PlannerSessionOutcomeKind[] = [];
+  const logLog = path.join(specPath, 'output-scope-replan.log');
+  const ids = actionIds.join(', ');
+
   let appended = false;
   let actionStarted = false;
   for (;;) {
@@ -485,6 +581,7 @@ export async function runScopeArbitration(
       return {
         status: 'exhausted', budget: exhausted, subtaskIds: actionIds,
         files: reports.flatMap(r => r.unlisted.map(u => u.path)), actionStarted,
+        planner: { sessions: [...sessionKinds], earlierRounds: earlierRoundRecords.size, earlierValidRounds },
       };
     }
     pipeline.scopeReplanCount = (pipeline.scopeReplanCount ?? 0) + 1;
@@ -495,9 +592,28 @@ export async function runScopeArbitration(
     deps.savePipelineState(pipeline);
     actionStarted = true;
 
+    const k = sessionKinds.length + 1;
+    const R = records[actionIds[0]].round;
+    const prefix = `[SCOPE-REPLAN] Planner session ${k} of round ${R} (subtask(s) ${ids})`;
+    const recordOutcome = (kind: PlannerSessionOutcomeKind, text: string, errorResult?: PlannerSessionResult['errorResult']) => {
+      sessionKinds.push(kind);
+      for (const id of actionIds) records[id].plannerOutcome = kind;
+      try {
+        const suffix = errorResult && ['valid', 'invalid', 'missing', 'unparseable'].includes(kind)
+          ? ` (the session ended with an error result: ${errorResult.subtype}${errorResult.excerpt ? `: ${errorResult.excerpt}` : ''})`
+          : '';
+        logToOutput(specPath, `${prefix}: ${text}${suffix} — log: ${logLog}\n`);
+      } catch { /* best-effort: never mask the original error */ }
+    };
+    try { logToOutput(specPath, `${prefix} starting — log: ${logLog}\n`); } catch { /* best-effort */ }
+
+    let session: PlannerSessionResult;
     try {
-      await runPlannerSession(deps, pipeline, reports);
+      session = await runPlannerSession(deps, pipeline, reports);
     } catch (err) {
+      const kind = classifyPlannerError(err);
+      recordOutcome(kind, plannerOutcomeText(kind, err, []));
+      if (kind !== 'rate-limited') deps.savePipelineState(pipeline);
       if (err instanceof RateLimitError) {
         // No verdict was produced: restore the budgets as they were on entry so the re-entry
         // after the limit resets assesses this action afresh instead of as a repeated round.
@@ -512,6 +628,14 @@ export async function runScopeArbitration(
       throw err;
     }
     const apply = await validateAndApplyVerdicts(pipeline, deps, reports, plan);
+    {
+      const verdictsPath = path.join(specPath, 'scope_verdicts.json');
+      const parsed = existsSync(verdictsPath) ? readJson<ScopeVerdictsFile>(verdictsPath) : null;
+      const parseable = !!parsed && typeof parsed === 'object' && Array.isArray(parsed.verdicts);
+      const kind: PlannerSessionOutcomeKind = apply.valid ? 'valid'
+        : !existsSync(verdictsPath) ? 'missing' : !parseable ? 'unparseable' : 'invalid';
+      recordOutcome(kind, plannerOutcomeText(kind, undefined, apply.problems), session.errorResult);
+    }
     if (apply.valid) {
       for (const id of actionIds) {
         records[id].approved = (apply.approvals[id] ?? []).map(p => scopeFileKey(id, p));

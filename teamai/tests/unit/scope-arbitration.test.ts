@@ -4,12 +4,18 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync
 import os from 'os';
 import path from 'path';
 
+import { EventEmitter } from 'events';
 const created: string[] = [];
+const emitters = new Map<string, EventEmitter>();
 vi.mock('../../src/lib/process-manager', () => ({
   processManager: {
     createSession: vi.fn(async () => 'sess-' + created.length),
     sendMessage: vi.fn((_id: string, msg: string) => { created.push(msg); }),
     killSession: vi.fn(),
+    getSessionEmitter: vi.fn((id: string) => {
+      if (!emitters.has(id)) emitters.set(id, new EventEmitter());
+      return emitters.get(id);
+    }),
   },
 }));
 vi.mock('../../src/lib/command-templates', () => ({
@@ -19,9 +25,13 @@ vi.mock('../../src/lib/command-templates', () => ({
 import {
   writeScopeReport, listPendingScopeReports, readScopeRejections, runScopeArbitration,
   integrateHeldSubtasks, writeScopeBudgetFailReport, scopeReportPath,
-  type ScopeArbitrationDeps, type ScopeReport,
+  describePlannerVerdicts, formatScopeBudgetExhaustedLine,
+  type ScopeArbitrationDeps, type ScopeReport, type ScopeExhausted,
 } from '../../src/lib/orchestrator/scope-arbitration';
 import { RateLimitError } from '../../src/lib/orchestrator/rate-limit';
+import { SessionExitedError, SessionKilledError } from '../../src/lib/orchestrator/errors';
+import { processManager } from '../../src/lib/process-manager';
+import { writeCompletionSummary } from '../../src/lib/orchestrator/qa-feedback';
 import type { TaskPipeline } from '../../src/lib/orchestrator/types';
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf-8' }).trim();
@@ -83,7 +93,7 @@ const log = () => readFileSync(path.join(spec, 'output.log'), 'utf-8');
 const cfg = { maxScopeStall: 2, maxScopeReplans: 6 };
 
 beforeEach(() => {
-  created.length = 0; sessions = 0; completed = []; verdictsToWrite = undefined;
+  created.length = 0; emitters.clear(); vi.mocked(processManager.killSession).mockClear(); sessions = 0; completed = []; verdictsToWrite = undefined;
   root = mkdtempSync(path.join(os.tmpdir(), 'scope-arb-'));
   repo = path.join(root, 'repo'); spec = path.join(root, 'spec');
   mkdirSync(repo); mkdirSync(spec);
@@ -343,5 +353,216 @@ describe('runScopeArbitration', () => {
   it('returns none without reports', async () => {
     plan([st(1, ['a.ts'])]);
     expect(await runScopeArbitration(makePipeline(), makeDeps(), cfg)).toEqual({ status: 'none', actionStarted: false });
+  });
+});
+
+describe('planner session outcome logging', () => {
+  const verdicts = (v: unknown[]) => ({ verdicts: v, serialize: [] });
+  const ap = (id: number, p: string) => ({ subtask_id: id, path: p, verdict: 'approve', reason: 'needed' });
+  const LOGP = () => path.join(spec, 'output-scope-replan.log');
+  const outcomeLines = () => log().split('\n').filter(l => /Planner session \d+ of round \d+ \(subtask\(s\) 1\):/.test(l));
+  const startLines = () => log().split('\n').filter(l => /Planner session \d+ of round \d+ \(subtask\(s\) 1\) starting/.test(l));
+
+  async function setupHeld() {
+    plan([st(1, ['a.ts'])]);
+    const head = heldBranch('feat-st1', { 'a.ts': 'a2\n', 'b.ts': 'b2\n' });
+    await report(1, { unlisted: ['b.ts'], session_head: head, held_ref: 'feat-st1' });
+  }
+  const withWait = (fn: (id: string) => Promise<void>): ScopeArbitrationDeps => ({ ...makeDeps(), waitForCompletion: fn });
+
+  it('AC1 valid', async () => {
+    await setupHeld();
+    verdictsToWrite = verdicts([ap(1, 'b.ts')]);
+    const pipeline = makePipeline();
+    const res = await runScopeArbitration(pipeline, makeDeps(), cfg);
+    expect(res.status).toBe('applied');
+    const l = log();
+    expect(l).toContain(`[SCOPE-REPLAN] Planner session 1 of round 1 (subtask(s) 1) starting — log: ${LOGP()}`);
+    expect(l).toContain(`[SCOPE-REPLAN] Planner session 1 of round 1 (subtask(s) 1): produced a valid scope_verdicts.json — log: ${LOGP()}`);
+    expect(l.indexOf('starting')).toBeLessThan(l.indexOf('produced a valid'));
+    expect(pipeline.scopeRoundHistory![1][0].plannerOutcome).toBe('valid');
+  });
+
+  it('AC2 missing', async () => {
+    await setupHeld();
+    const res = await runScopeArbitration(makePipeline(), makeDeps(), cfg);
+    expect(res.status).toBe('exhausted');
+    expect(log()).toContain(': wrote no scope_verdicts.json — the session completed without writing it — log: ');
+    expect(log()).toContain('[SCOPE-REPLAN] Invalid scope verdicts: scope_verdicts.json is missing');
+  });
+
+  it('AC3 unparseable and invalid', async () => {
+    await setupHeld();
+    verdictsToWrite = 'x';
+    await runScopeArbitration(makePipeline(), makeDeps(), cfg);
+    expect(log()).toContain(': wrote a scope_verdicts.json that is not parseable or has no verdicts array — log: ');
+    rmSync(path.join(spec, 'output.log'));
+    verdictsToWrite = verdicts([]);
+    const p = makePipeline();
+    await runScopeArbitration(p, makeDeps(), cfg);
+    expect(log()).toContain(': produced scope_verdicts.json, but it is invalid: no verdict for subtask 1 ');
+    expect(p.scopeRoundHistory![1][0].plannerOutcome).toBe('invalid');
+  });
+
+  it('AC4 rate-limited: same instance, outcome line before the #135 line, budgets restored', async () => {
+    await setupHeld();
+    const pipeline = makePipeline();
+    const err = new RateLimitError(Math.floor(Date.now() / 1000) + 60);
+    await expect(runScopeArbitration(pipeline, withWait(async () => { throw err; }), cfg)).rejects.toBe(err);
+    const l = log();
+    const o = l.indexOf(`wrote no scope_verdicts.json — usage or rate limit reached (resets ${new Date(err.resetsAt * 1000).toISOString()})`);
+    const r = l.indexOf('Planner session was rate-limited — round not counted against the budgets');
+    expect(o).toBeGreaterThan(-1);
+    expect(r).toBeGreaterThan(o);
+    expect(pipeline.scopeReplanCount).toBe(0);
+    expect(pipeline.scopeStallCounts).toEqual({ 1: 0 });
+    expect(pipeline.scopeRoundHistory![1]).toEqual([]);
+  });
+
+  it('AC5 killed: same instance, stall text, state saved after plannerOutcome set', async () => {
+    await setupHeld();
+    const pipeline = makePipeline();
+    const err = new SessionKilledError('SIGTERM', 'stalled', 'idle');
+    const deps = withWait(async () => { throw err; });
+    const seen: unknown[] = [];
+    (deps.savePipelineState as ReturnType<typeof vi.fn>).mockImplementation(p => { seen.push(p.scopeRoundHistory?.[1]?.[0]?.plannerOutcome); });
+    await expect(runScopeArbitration(pipeline, deps, cfg)).rejects.toBe(err);
+    expect(log()).toContain('the session was killed (signal SIGTERM, stall detector: idle)');
+    expect(seen[seen.length - 1]).toBe('killed');
+
+    const err2 = new SessionKilledError('SIGKILL');
+    await expect(runScopeArbitration(makePipeline(), withWait(async () => { throw err2; }), cfg)).rejects.toBe(err2);
+    expect(log()).toContain('the session was killed (signal SIGKILL) — log: ');
+  });
+
+  it('AC6 exited non-zero', async () => {
+    await setupHeld();
+    const err = new SessionExitedError(1);
+    await expect(runScopeArbitration(makePipeline(), withWait(async () => { throw err; }), cfg)).rejects.toBe(err);
+    expect(log()).toContain('wrote no scope_verdicts.json — the session exited with code 1 — log: ');
+  });
+
+  it('AC7 session error from createSession and waitForCompletion', async () => {
+    await setupHeld();
+    const err = new Error('spawn ENOENT');
+    vi.mocked(processManager.createSession).mockRejectedValueOnce(err);
+    await expect(runScopeArbitration(makePipeline(), makeDeps(), cfg)).rejects.toBe(err);
+    expect(log()).toContain('wrote no scope_verdicts.json — the session failed: spawn ENOENT');
+    expect(processManager.killSession).not.toHaveBeenCalled();
+
+    const boom = new Error('boom');
+    await expect(runScopeArbitration(makePipeline(), withWait(async () => { throw boom; }), cfg)).rejects.toBe(boom);
+    expect(log()).toContain('the session failed: boom');
+  });
+
+  it('AC8 error result capture, truncation, is_error false, no emitter', async () => {
+    await setupHeld();
+    const emitting = (result: unknown, isError = true) => withWait(async id => {
+      emitters.get(id)!.emit('event', { sessionId: id, event: { type: 'result', is_error: isError, subtype: 'error_during_execution', result } });
+    });
+    await runScopeArbitration(makePipeline(), emitting('Claude AI usage\n  limit reached'), cfg);
+    expect(log()).toContain('the session completed without writing it (the session ended with an error result: error_during_execution: Claude AI usage limit reached) — log: ');
+
+    rmSync(path.join(spec, 'output.log'));
+    await runScopeArbitration(makePipeline(), emitting('y'.repeat(300)), cfg);
+    expect(log()).toContain(`error_during_execution: ${'y'.repeat(200)}…)`);
+    expect(log()).not.toContain('y'.repeat(201));
+
+    rmSync(path.join(spec, 'output.log'));
+    await runScopeArbitration(makePipeline(), emitting('fine', false), cfg);
+    expect(log()).not.toContain('ended with an error result');
+
+    rmSync(path.join(spec, 'output.log'));
+    const pm = processManager as unknown as { getSessionEmitter?: unknown };
+    const saved = pm.getSessionEmitter;
+    delete pm.getSessionEmitter;
+    try { await runScopeArbitration(makePipeline(), makeDeps(), cfg); } finally { pm.getSessionEmitter = saved; }
+    expect(log()).toContain('the session completed without writing it — log: ');
+  });
+
+  it('AC8 listener is detached after the session', async () => {
+    await setupHeld();
+    verdictsToWrite = verdicts([ap(1, 'b.ts')]);
+    await runScopeArbitration(makePipeline(), makeDeps(), cfg);
+    expect([...emitters.values()].every(e => e.listenerCount('event') === 0)).toBe(true);
+  });
+
+  it('AC9 one start and one outcome line per session', async () => {
+    await setupHeld();
+    let n = 0;
+    verdictsToWrite = () => (++n === 1 ? null : verdicts([ap(1, 'b.ts')]));
+    await runScopeArbitration(makePipeline(), makeDeps(), { maxScopeStall: 3, maxScopeReplans: 6 });
+    expect(startLines()).toHaveLength(2);
+    const out = outcomeLines();
+    expect(out).toHaveLength(2);
+    expect(out[0]).toContain('Planner session 1 of round 1 (subtask(s) 1): wrote no');
+    expect(out[1]).toContain('Planner session 2 of round 1 (subtask(s) 1): produced a valid');
+  });
+
+  it('a throwing logToOutput does not mask the original error', async () => {
+    await setupHeld();
+    const err = new SessionExitedError(2);
+    const logDir = path.join(spec, 'output.log');
+    mkdirSync(logDir); // appending to a directory makes every log write throw
+    await expect(runScopeArbitration(makePipeline(), withWait(async () => { throw err; }), cfg)).rejects.toBe(err);
+  });
+
+  it('AC10 exhausted after bad sessions', async () => {
+    await setupHeld();
+    const res = await runScopeArbitration(makePipeline(), makeDeps(), cfg);
+    expect(res.status).toBe('exhausted');
+    expect((res as ScopeExhausted).planner).toEqual({ sessions: ['missing'], earlierRounds: 0, earlierValidRounds: 0 });
+    writeScopeBudgetFailReport(spec, res as ScopeExhausted);
+    const qa = JSON.parse(readFileSync(path.join(spec, 'qa_report.json'), 'utf-8'));
+    expect(qa.criteria[0].notes).toContain(
+      `The planner never produced a valid verdict in this round: 1 session(s) ended missing. There were no earlier scope-arbitration rounds. Planner log: ${LOGP()}`);
+
+    // AC12
+    await writeCompletionSummary(spec, 't', { update: vi.fn() } as never, 'implement-failure', { qaAttempt: 0 } as never);
+    expect(readFileSync(path.join(spec, 'completion_summary.md'), 'utf-8')).toContain('The planner never produced a valid verdict in this round');
+  });
+
+  describe('AC11 exhausted on entry', () => {
+    const run = async (rec: Record<string, unknown>) => {
+      plan([st(1, ['a.ts'])]);
+      const head = heldBranch('feat-st1', { 'b.ts': 'b2\n' });
+      await report(1, { unlisted: ['b.ts'], session_head: head, held_ref: 'feat-st1' });
+      const pipeline = makePipeline();
+      pipeline.scopeStallCounts = { 1: 1 };
+      pipeline.scopeRoundHistory = { 1: [{ round: 1, failed: ['1:b.ts'], passed: [], approved: [], ...rec }] };
+      pipeline.scopeReplanCount = 1;
+      const res = await runScopeArbitration(pipeline, makeDeps(), cfg);
+      expect(sessions).toBe(0);
+      return res as ScopeExhausted;
+    };
+    it('legacy record without approvals', async () => {
+      const res = await run({});
+      expect(res.planner).toEqual({ sessions: [], earlierRounds: 1, earlierValidRounds: 0 });
+      writeScopeBudgetFailReport(spec, res);
+      expect(JSON.parse(readFileSync(path.join(spec, 'qa_report.json'), 'utf-8')).criteria[0].notes).toContain(
+        'No planner session ran in this round: the budget was already spent when the round began. It produced a valid verdict in 0 of 1 earlier round(s).');
+    });
+    it('plannerOutcome valid', async () => {
+      expect((await run({ plannerOutcome: 'valid' })).planner!.earlierValidRounds).toBe(1);
+    });
+    it('legacy approved', async () => {
+      expect((await run({ approved: ['1:b.ts'] })).planner!.earlierValidRounds).toBe(1);
+    });
+  });
+
+  it('AC13 notes unchanged without planner', () => {
+    writeScopeBudgetFailReport(spec, { status: 'exhausted', budget: 'stall', subtaskIds: [1], files: ['b.ts'] });
+    expect(JSON.parse(readFileSync(path.join(spec, 'qa_report.json'), 'utf-8')).criteria[0].notes).toBe(
+      'The stall budget (consecutive scope-arbitration rounds without progress) was exhausted. Subtask(s) 1 keep changing files outside their plan `files`: b.ts');
+  });
+
+  it('AC14 formatScopeBudgetExhaustedLine', () => {
+    const planner = { sessions: ['missing' as const], earlierRounds: 0, earlierValidRounds: 0 };
+    const line = formatScopeBudgetExhaustedLine({ status: 'exhausted', budget: 'stall', subtaskIds: [1], files: [], planner }, spec);
+    expect(line).toContain('[SCOPE-BUDGET] Scope arbitration stall budget exhausted for subtask(s) 1 — ');
+    expect(line).toContain(describePlannerVerdicts(planner, spec));
+    expect(line.endsWith('— advancing to failed\n')).toBe(true);
+    expect(formatScopeBudgetExhaustedLine({ status: 'exhausted', budget: 'rounds', subtaskIds: [1, 2], files: [] }, spec))
+      .toBe('\n[SCOPE-BUDGET] Scope arbitration rounds budget exhausted for subtask(s) 1, 2 — advancing to failed\n');
   });
 });
