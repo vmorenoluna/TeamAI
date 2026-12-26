@@ -2,7 +2,7 @@
  * Tests for Orchestrator.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
-import { mkdirSync, writeFileSync, existsSync, readFileSync, rmSync, unlinkSync } from 'fs';
+import { mkdirSync, writeFileSync, existsSync, readFileSync, rmSync, unlinkSync, utimesSync } from 'fs';
 import { join, basename } from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
@@ -1997,6 +1997,31 @@ describe('Orchestrator', () => {
       const feedback = readFileSync(join(testData.taskDir, 'qa_feedback.md'), 'utf-8');
       expect(feedback).toContain('Docstring matches constant');
       expect(feedback).toContain('Stale docstring');
+    });
+
+    it('dates the replayed rework to when QA raised it, so fixes made since still count', async () => {
+      testData = setupTestProject();
+      writeFileSync(join(testData.taskDir, 'spec.md'), '# Spec');
+      writeFileSync(join(testData.taskDir, 'plan.json'), JSON.stringify({
+        subtasks: [{ id: 1, title: 'x', description: 'x', files: [], acceptance_criteria: [], files_to_create: ['a.txt'] }],
+      }));
+      const reportPath = join(testData.taskDir, 'qa_report.json');
+      writeFileSync(reportPath, JSON.stringify({
+        overall: 'FAIL',
+        criteria: [{ criterion: 'A', status: 'FAIL', fix_needed: 'fix', subtask_ids: [1] }],
+      }));
+      utimesSync(reportPath, 1000, 1000);
+      const orch = makeOrch(testData.root, getOrchestrator);
+
+      const executeSpy = vi.spyOn(orch as AnyOrch, 'executePhase').mockResolvedValue(undefined);
+      try {
+        await orch.moveTaskToPhase(testData.taskId, 'implement');
+      } finally {
+        executeSpy.mockRestore();
+      }
+
+      const plan = JSON.parse(readFileSync(join(testData.taskDir, 'plan.json'), 'utf-8'));
+      expect(plan.subtasks[0].rework).toEqual({ since: 1000, files: ['a.txt'] });
     });
 
     it('also survives a retry to spec, so it is still there once implement is reached', async () => {

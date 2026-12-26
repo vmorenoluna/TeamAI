@@ -195,6 +195,10 @@ export interface PlanSubtask {
   parallel_group?: string;
   completed?: boolean;
   qa_flagged?: boolean;
+  /** Recorded when the subtask is sent back for changes: each of `files` (a subset
+   *  of `files_to_create`) must be committed at or after `since` (epoch seconds).
+   *  The only source of the deliverable freshness rule. Cleared with `qa_flagged`. */
+  rework?: { since: number; files: string[] };
   depends_on?: number[];
   /** Files or directories this subtask must create on disk.
    *  Verified after the session ends -- subtask stays incomplete if any are missing. */

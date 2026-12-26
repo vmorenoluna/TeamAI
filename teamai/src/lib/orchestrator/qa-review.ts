@@ -255,6 +255,7 @@ export function resolveQaFlaggedSubtasksOnPass(pipeline: TaskPipeline): void {
       if (!s.qa_flagged) continue;
       s.completed = true;
       delete s.qa_flagged;
+      delete s.rework;
       changed = true;
     }
     if (changed) writeFileSync(planPath, JSON.stringify(plan, null, 2));

@@ -7,7 +7,7 @@
  *
  * Decomposed (T16) into six named helpers called in sequence by runImplement.
  */
-import { readFileSync, writeFileSync, existsSync, readdirSync, unlinkSync, renameSync, rmSync, statSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync, unlinkSync, renameSync, rmSync } from 'fs';
 import { PipelineConfigError, WorktreeError, PushVerificationError, SessionKilledError } from './errors';
 import { readJsonFile } from '../json-io';
 import path from 'path';
@@ -35,7 +35,6 @@ import type { PipelinePhase } from '@/constants/phases';
 import type { TaskPipeline, QaReport, PlanSubtask, SessionOptsResult } from './types';
 import { ORCHESTRATOR_FAIL_TYPE } from './types';
 import type { FailureReason } from './qa-feedback';
-import { readFilesToFix } from './qa-feedback';
 import {
   listPendingScopeReports, readScopeRejections, writeScopeReport, runScopeArbitration, integrateHeldSubtasks,
   writeScopeBudgetFailReport, readScopeDeferral, recordScopeDeferral, clearScopeDeferral, type ScopeArbitrationDeps,
@@ -706,7 +705,7 @@ export function cleanQaFlaggedMarkers(pipeline: ImplementPipeline): void {
     let cleaned = false;
     if (planAfter.subtasks) {
       for (const s of planAfter.subtasks) {
-        if (s.qa_flagged) { delete s.qa_flagged; cleaned = true; }
+        if (s.qa_flagged) { delete s.qa_flagged; delete s.rework; cleaned = true; }
       }
     }
     if (cleaned) writeFileSync(planPath, JSON.stringify(planAfter, null, 2));
@@ -718,22 +717,6 @@ export function cleanQaFlaggedMarkers(pipeline: ImplementPipeline): void {
 }
 
 /**
- * The `files_to_create` paths a dispatch must freshly (re)commit — one rule for
- * every pass. Freshness exists to reject stale evidence the dispatch was meant
- * to produce, so only the deliverables QA said need fixing count. `filesToFix`
- * null = nothing narrows the dispatch (the first pass, or QA/a human didn't say
- * which files), so every deliverable is relevant; an empty array = QA asserts
- * no file needs to change, so none is required to be fresh.
- *
- * @internal — exported for unit tests only. Not part of the public API.
- */
-export function relevantDeliverables(filesToCreate: string[], filesToFix: string[] | null): string[] {
-  if (filesToFix === null) return filesToCreate;
-  const fix = new Set(filesToFix);
-  return filesToCreate.filter(f => fix.has(f));
-}
-
-/**
  * Where a `files_to_create` deliverable stands on the BRANCH — the only source
  * of truth for "has this been produced". Sessions are irrelevant: a subtask is
  * often worked on across several sessions (wakeup re-entries, retries after a
@@ -742,9 +725,9 @@ export function relevantDeliverables(filesToCreate: string[], filesToFix: string
  *
  * - `missing`     — not in the worktree.
  * - `uncommitted` — in the worktree but untracked or modified; not yet on the branch.
- * - `stale`       — committed, but this is a QA/human rework of the file and its
- *                   last commit predates the feedback, so the rework hasn't touched it.
- * - `ok`          — committed (and, for a rework, committed after the feedback).
+ * - `stale`       — committed, but the subtask was sent back to change the file and
+ *                   its last commit predates that, so the rework hasn't touched it.
+ * - `ok`          — committed (and, for a rework, committed since the send-back).
  *
  * Git failures degrade to existence-only. Gitignored deliverables never show in
  * `git status`, so they too fall back to existence.
@@ -812,26 +795,9 @@ export async function filesAlreadyChangedOnBranch(
   return false;
 }
 
-/**
- * The instant (epoch seconds) a QA/human rework began — when its feedback file
- * was written — or null when no rework is in play. A rework deliverable only
- * counts once it was committed at or after this instant (author date, which
- * survives rebases and cherry-picks).
- */
-function reworkFloorSeconds(specPath: string): number | null {
-  for (const name of ['human_feedback.md', 'qa_feedback.md']) {
-    const p = path.join(specPath, name);
-    if (existsSync(p)) {
-      try { return Math.floor(statSync(p).mtimeMs / 1000); } catch { /* try next */ }
-    }
-  }
-  return null;
-}
-
-/** QA's files_to_fix for the current rework; null when absent, or a human directive is in play. */
-function reworkFilesToFix(specPath: string): string[] | null {
-  if (existsSync(path.join(specPath, 'human_feedback.md'))) return null;
-  return readFilesToFix(specPath);
+/** The earliest commit time `file` must have to count for `subtask`; null when any commit does. */
+function freshnessFloor(subtask: PlanSubtask, file: string): number | null {
+  return subtask.rework?.files.includes(file) ? subtask.rework.since : null;
 }
 
 /**
@@ -857,10 +823,9 @@ function reworkFilesToFix(specPath: string): string[] | null {
  * marked completed here regardless of which subtask's — or which session's —
  * work produced them (see `deliverableState`). The branch is the source of
  * truth, not the session or pass that happened to commit. The one exception is
- * a subtask QA re-dispatched (`qa_flagged`): its deliverables must have been
- * committed after the rework feedback was written, so a file left over from the
- * QA-rejected round can't pass as the fix. Without a `execGitCapture`, this
- * falls back to existence-only.
+ * a file named in a subtask's `rework` record: it must have been committed since
+ * then, so a file left over from the QA-rejected round can't pass as the fix.
+ * Without a `execGitCapture`, this falls back to existence-only.
  *
  * Also flags (`qa_flagged: true`) any not-yet-complete real subtask whose
  * `depends_on` are now all satisfied by this reconciliation pass, so a
@@ -883,18 +848,12 @@ export async function reconcileSubtaskCompletionFromDeliverables(
   let changed = false;
   const newlyCompletedIds: number[] = [];
 
-  const filesToFix = reworkFilesToFix(specPath);
-  const floor = reworkFloorSeconds(specPath);
-
   for (const s of subtasks) {
     if (s.completed || s.id === 9999 || !s.files_to_create?.length) continue;
-    // Only a subtask QA re-dispatched must show fresh work; everything else is
-    // done as soon as its deliverables are committed on the branch.
-    const mustBeFresh = new Set(s.qa_flagged ? relevantDeliverables(s.files_to_create, filesToFix) : []);
     let allDone = true;
     for (const f of s.files_to_create) {
       const state = execGitCapture
-        ? await deliverableState(cwd, f, execGitCapture, mustBeFresh.has(f) ? floor : null, specPath)
+        ? await deliverableState(cwd, f, execGitCapture, freshnessFloor(s, f), specPath)
         : (existsSync(path.join(cwd, f)) ? 'ok' : 'missing');
       if (state !== 'ok') { allDone = false; break; }
     }
@@ -1888,13 +1847,8 @@ export async function verifySubtaskDeliverables(
   // a later session that finds the work already committed has nothing to
   // redo. Demanding that THIS session touched the file made that
   // unsatisfiable and burned the retry cap on correct no-op sessions. The
-  // one freshness rule left is for a QA/human rework dispatch (qa_flagged):
-  // the deliverable must be committed after the feedback was written.
-  const floor = reworkFloorSeconds(pipeline.specPath);
-  const mustBeFresh = new Set(subtask.qa_flagged
-    ? relevantDeliverables(filesToCreate, reworkFilesToFix(pipeline.specPath))
-    : []);
-  const stateOf = (f: string) => deliverableState(cwd, f, deps.execGitCapture, mustBeFresh.has(f) ? floor : null, pipeline.specPath);
+  // one freshness rule left is the subtask's own `rework` record.
+  const stateOf = (f: string) => deliverableState(cwd, f, deps.execGitCapture, freshnessFloor(subtask, f), pipeline.specPath);
   let skipCompletion = false;
   for (const file of filesToCreate) {
     const state = await stateOf(file);
@@ -1903,7 +1857,7 @@ export async function verifySubtaskDeliverables(
     logToOutput(pipeline.specPath, '\n[VERIFY] Subtask ' + subtask.id + ': ' + (
       state === 'missing' ? 'expected file/directory missing'
       : state === 'uncommitted' ? 'not committed on the branch (untracked or modified)'
-      : 'committed before the QA rework feedback was written (unchanged by the rework)'
+      : 'committed before the subtask was sent back for changes (unchanged by the rework)'
     ) + ' — ' + file + '\n');
   }
   if (!skipCompletion) return 'ok';

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- A subtask reworked after a QA failure is no longer rejected as stale because of feedback given later. The "deliverable must be committed after the rework began" check read the modification time of `human_feedback.md` or `qa_feedback.md` at verification time, so feedback to the planner about other subtasks made an already committed fix look untouched: a correct no-op session failed three times and took the task with it. What a rework must re-commit, and since when, is now recorded on the subtask in `plan.json` when QA sends it back, and nothing else imposes the check. Human feedback to the coder and dependents re-opened after a rework no longer require a fresh commit of every deliverable. Retrying a task keeps the original QA time. Tasks already mid-rework when you upgrade carry no record, so the check does not apply to them
+
 - A subtask whose deliverable is a file under the task's spec directory (`.teamai/<slug>/…`, e.g. probe or sweep output) no longer fails deliverable verification as "missing". The check looked for it inside the worktree, which never contains the spec directory, so a correct, finished subtask burned its three retries and failed the whole task. Such a file is now resolved against the project root and accepted once it exists; it is never committed, so no commit or freshness check applies. The plan instructions now say to write these paths as `.teamai/<slug>/<file>`
 
 ## [0.5.0] — 2026-12-10

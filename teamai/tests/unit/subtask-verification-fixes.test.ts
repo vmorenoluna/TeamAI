@@ -258,7 +258,7 @@ describe('runImplement — no-op subtask detection', () => {
     }
   });
 
-  it('rejects a QA-rework files_to_create deliverable last committed before the feedback, instead of marking it completed', async () => {
+  it('rejects a QA-rework files_to_create deliverable last committed before the send-back, instead of marking it completed', async () => {
     // Regression test for task a-later-demo-task:
     // subtask 15's five files_to_create had existed on disk since a stale
     // commit from an EARLIER, QA-rejected round. This session's coder only
@@ -272,6 +272,7 @@ describe('runImplement — no-op subtask detection', () => {
         id: 15, title: 'Job-level verification', description: 'Gate on a fresh job',
         files_to_create: ['results/gate-report.txt'], acceptance_criteria: ['All gates pass'],
         qa_flagged: true, completed: false,
+        rework: { since: Math.floor(Date.now() / 1000), files: ['results/gate-report.txt'] },
       }],
     }));
     writeFileSync(join(project.taskDir, 'qa_feedback.md'), '# QA Feedback\n\nRe-run the job — prior evidence was stale.');
@@ -368,9 +369,10 @@ describe('runImplement — no-op subtask detection', () => {
         id: 4, title: 'Run job', description: 'Commit job artefacts',
         files_to_create: ['results/job.log', 'results/job.jsonl'], acceptance_criteria: ['Artefacts exist'],
         qa_flagged: true, completed: false,
+        rework: { since: 0, files: ['results/job.log'] },
       }],
     }));
-    writeFileSync(join(project.taskDir, 'qa_feedback.md'), '# QA Feedback\n\n<!-- teamai:files_to_fix ["results/job.log"] -->\n');
+    writeFileSync(join(project.taskDir, 'qa_feedback.md'), '# QA Feedback\n');
 
     const worktreeDir = join(project.root, 'worktrees', 'test-task');
 
