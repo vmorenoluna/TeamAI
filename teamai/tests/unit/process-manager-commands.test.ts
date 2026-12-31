@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ProcessManager } from '@/lib/process-manager';
 import { EventEmitter } from 'events';
 import type { AgentSession } from '@/lib/process-manager';
@@ -142,6 +142,12 @@ describe('ProcessManager — sendMessage', () => {
 // ── killSession ──────────────────────────────────────────────────────────────
 
 describe('ProcessManager — killSession', () => {
+  // These tests cover the POSIX kill path (a direct SIGTERM). On Windows killSession
+  // runs taskkill first, which process-manager-tree-kill tests cover.
+  const originalPlatform = process.platform;
+  beforeEach(() => { Object.defineProperty(process, 'platform', { value: 'linux' }); });
+  afterEach(() => { Object.defineProperty(process, 'platform', { value: originalPlatform }); });
+
   let pm: ProcessManager;
 
   beforeEach(() => {

@@ -31,7 +31,10 @@ import type { ChildEntry } from '@/engine/child-registry';
 const TEAMAI_ROOT = resolve(__dirname, '..', '..');
 const ENGINE_ENTRY = join(TEAMAI_ROOT, 'engine.ts');
 const TSX_LOADER = pathToFileURL(createRequire(join(TEAMAI_ROOT, 'package.json')).resolve('tsx')).href;
-const WAIT_MS = 30_000;
+// Generous on purpose: taskkill and Win32_Process go through WMI, which can take
+// tens of seconds per call on a busy or unhealthy Windows machine.
+const WAIT_MS = 120_000;
+const TEST_MS = 360_000;
 
 let tempDirs: string[] = [];
 let enginePids: number[] = [];
@@ -43,16 +46,40 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+/**
+ * Windows `spawn('claude')` only finds .exe/.com files, so a claude.cmd stub is
+ * skipped in favour of any installed CLI. This claude.exe runs stub.cmd beside it.
+ */
+function compileWinStub(dir: string): void {
+  const source = join(dir, 'stub.cs');
+  writeFileSync(source, `using System;
+using System.Diagnostics;
+class Stub {
+  static int Main() {
+    var script = AppDomain.CurrentDomain.BaseDirectory + "stub.cmd";
+    var info = new ProcessStartInfo(Environment.GetEnvironmentVariable("ComSpec"), "/d /s /c \\"\\"" + script + "\\"\\"");
+    info.UseShellExecute = false;
+    var child = Process.Start(info);
+    child.WaitForExit();
+    return child.ExitCode;
+  }
+}
+`);
+  const csc = join(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+  execFileSync(csc, ['/nologo', `/out:${join(dir, 'claude.exe')}`, source], { stdio: 'ignore' });
+}
+
 /** A `claude` stub on PATH: exits 1 at once, or (hold) stays alive until killed. */
 function makeStubDir(hold: boolean, detached = false): string {
   const dir = makeTempDir('teamai-ipc-stub-');
   if (process.platform === 'win32') {
     // detached: also starts a ping (127.0.0.2) whose parent chain is broken (the intermediate cmd exits at once)
-    const detachedLine = detached ? 'start "" /b cmd /c "start "" /b ping -n 120 127.0.0.2 >nul"\r\n' : '';
+    const detachedLine = detached ? 'start "" /b cmd /c "start "" /b ping -n 600 127.0.0.2 >nul"\r\n' : '';
     writeFileSync(
-      join(dir, 'claude.cmd'),
-      hold ? `@echo off\r\n${detachedLine}ping -n 120 127.0.0.1 >nul\r\n` : '@echo off\r\nexit /b 1\r\n',
+      join(dir, 'stub.cmd'),
+      hold ? `@echo off\r\n${detachedLine}ping -n 600 127.0.0.1 >nul\r\n` : '@echo off\r\nexit /b 1\r\n',
     );
+    compileWinStub(dir);
   } else {
     const stub = join(dir, 'claude');
     writeFileSync(stub, hold ? '#!/bin/sh\nexec sleep 120\n' : '#!/bin/sh\nexit 1\n');
@@ -105,7 +132,8 @@ function listWinProcesses(): WinProcess[] {
     "$p = Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; parentPid = [int]$_.ParentProcessId; name = [string]$_.Name; commandLine = [string]$_.CommandLine; created = $_.CreationDate.ToString('o') } }; ConvertTo-Json -InputObject @($p) -Compress";
   const out = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 });
   if (out.status !== 0) throw new Error(`powershell process listing failed: ${out.stderr}`);
-  return JSON.parse(out.stdout) as WinProcess[];
+  // Windows PowerShell can emit raw control characters from a process's command line.
+  return JSON.parse(out.stdout.replace(/[\u0000-\u001f]/g, ' ')) as WinProcess[];
 }
 
 /** All descendants of `rootPid`, walking ParentProcessId (a child must not predate its parent: pid reuse guard). */
@@ -257,7 +285,7 @@ afterEach(async () => {
   }
   for (const pid of enginePids) killPid(pid);
   for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
-});
+}, TEST_MS);
 
 describe('engine IPC (real forked engine)', () => {
   it('AC2: round-trips calls, rehydrates remote errors and rejects unknown methods', async () => {
@@ -285,7 +313,7 @@ describe('engine IPC (real forked engine)', () => {
     const unknown = await engineCall('no.suchMethod', []).catch((e: unknown) => e);
     expect(unknown).toBeInstanceOf(EngineRemoteError);
     expect((unknown as Error).name).toBe(ENGINE_METHOD_NOT_FOUND);
-  }, 60_000);
+  }, TEST_MS);
 
   it('AC3: Retry crosses the IPC boundary and resumes the failed task at its failed phase', async () => {
     const engineEnv = makeEngineEnv();
@@ -314,7 +342,7 @@ describe('engine IPC (real forked engine)', () => {
 
     await phaseChange;
     expect(phaseOnArrival).toBe('plan');
-  }, 60_000);
+  }, TEST_MS);
 
   it('AC5: a rejected background operation in the engine reaches the UI as ok:false', async () => {
     const engineEnv = makeEngineEnv();
@@ -349,7 +377,7 @@ describe('engine IPC (real forked engine)', () => {
     // The registry lives in the engine: query it across the boundary
     const stored = await engineCall<{ status: string; error?: string }>('background.getResult', [{ operationId: 'op-1' }]);
     expect(stored).toEqual({ status: 'failed', error: result.error });
-  }, 60_000);
+  }, TEST_MS);
 
   it('AC12: the engine exits within 5 s when its IPC channel is disconnected', async () => {
     const engineEnv = makeEngineEnv();
@@ -375,7 +403,7 @@ describe('engine IPC (real forked engine)', () => {
     });
     proc.disconnect();
     await exited;
-  }, 60_000);
+  }, TEST_MS);
 
   it('AC14: the child registry lists agent and terminal PIDs and drops them after exit', async () => {
     const engineEnv = makeEngineEnv(true);
@@ -409,7 +437,7 @@ describe('engine IPC (real forked engine)', () => {
       (entries) => !entries.some(e => e.sessionId === agentId || e.sessionId === terminalId),
     );
     expect(remaining).toEqual([]);
-  }, 60_000);
+  }, TEST_MS);
 
   it.skipIf(process.platform !== 'win32')('AC8: sessions.kill ends the tool child of the session on Windows', async () => {
     const engineEnv = makeEngineEnv(true);
@@ -432,8 +460,8 @@ describe('engine IPC (real forked engine)', () => {
     await waitUntil('all session descendants to be gone', () => {
       const all = listWinProcesses();
       return descendants.some(d => isWinAlive(all, d)) ? undefined : true;
-    }, 10_000);
-  }, 60_000);
+    });
+  }, TEST_MS);
 
   it.skipIf(process.platform !== 'win32')('AC9: sessions.kill leaves a detached job (broken parent chain) running on Windows', async () => {
     const engineEnv = makeEngineEnv(true, true);
@@ -461,13 +489,13 @@ describe('engine IPC (real forked engine)', () => {
       });
 
       await engineCall('sessions.kill', [{ sessionId: agentId }]);
-      await new Promise(r => setTimeout(r, 3_000));
-
-      const all = listWinProcesses();
+      const all = await waitUntil('the attached ping to be gone', () => {
+        const snapshot = listWinProcesses();
+        return isWinAlive(snapshot, attached) ? undefined : snapshot;
+      });
       expect(isWinAlive(all, detached)).toBe(true);
-      expect(isWinAlive(all, attached)).toBe(false);
     } finally {
       killPid(detached.pid); // so afterEach can remove the temp dirs
     }
-  }, 90_000);
+  }, TEST_MS);
 });

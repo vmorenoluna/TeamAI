@@ -235,7 +235,7 @@ describe('runScopeArbitration', () => {
       ['cycle', () => verdicts([ap(1, 'b.ts'), ap(1, 'x.md')], [{ subtask_id: 1, parallel_group: 'Z', depends_on: [2] }])],
       ['shared file in same group', () => verdicts([ap(1, 'b.ts'), ap(1, 'x.md')])],
     ];
-    it.each(cases)('%s leaves plan/hold intact, +1 stall, no new round record', async (name, v) => {
+    it.each(cases)('%s leaves plan/hold intact, +1 stall per session, no new round record', async (name, v) => {
       plan([
         st(1, ['a.ts'], { parallel_group: 'B' }),
         st(2, ['x.md'], { parallel_group: 'B', depends_on: name === 'cycle' ? [1] : [] }),
@@ -254,7 +254,7 @@ describe('runScopeArbitration', () => {
       expect(existsSync(scopeReportPath(spec, 1))).toBe(true);
       expect(git(repo, 'branch', '--list', 'feat-st1')).not.toBe('');
       expect(log()).toContain('[SCOPE-REPLAN] Invalid scope verdicts:');
-      expect(pipeline.scopeStallCounts![1]).toBe(2); // 1 for the no-progress round + 1 for the invalid file
+      expect(pipeline.scopeStallCounts![1]).toBe(2); // one per invalid session
       expect(pipeline.scopeRoundHistory![1]).toHaveLength(1);
     });
   });
@@ -273,7 +273,7 @@ describe('runScopeArbitration', () => {
     expect(log()).toContain('1 serialization(s)');
   });
 
-  it('invalid then retry: second session with stall 3, exhausted with default 2', async () => {
+  it('invalid then retry: applied by the second session; two invalid sessions exhaust the default 2', async () => {
     await setupHeld();
     let n = 0;
     verdictsToWrite = () => (++n === 1 ? null : verdicts([ap(1, 'b.ts')]));
@@ -284,10 +284,10 @@ describe('runScopeArbitration', () => {
     expect(pipeline.scopeReplanCount).toBe(2);
     expect(pipeline.scopeRoundHistory![1]).toHaveLength(1);
 
-    n = 0; sessions = 0;
-    const p2 = makePipeline();
-    expect((await runScopeArbitration(p2, makeDeps(), cfg)).status).toBe('exhausted');
-    expect(sessions).toBe(1);
+    sessions = 0;
+    verdictsToWrite = null;
+    expect((await runScopeArbitration(makePipeline(), makeDeps(), cfg)).status).toBe('exhausted');
+    expect(sessions).toBe(2);
   });
 
   it('a rate-limited planner session is free: budgets are restored and the re-entry is not a repeated round', async () => {
@@ -324,13 +324,29 @@ describe('runScopeArbitration', () => {
     expect(pipeline.scopeRoundHistory![1]).toEqual([]);
   });
 
+  it('arbitrates a new file after an approved one instead of failing on the stall budget', async () => {
+    plan([st(1, ['a.ts'])]);
+    const first = heldBranch('feat-st1', { 'b.ts': 'b2\n' });
+    await report(1, { unlisted: ['b.ts'], session_head: first, held_ref: 'feat-st1' });
+    verdictsToWrite = verdicts([ap(1, 'b.ts')]);
+    const pipeline = makePipeline();
+    expect((await runScopeArbitration(pipeline, makeDeps(), cfg)).status).toBe('applied');
+
+    const second = heldBranch('feat-st1-next', { 'x.md': 'x2\n' });
+    await report(1, { unlisted: ['x.md'], session_head: second, held_ref: 'feat-st1-next' });
+    verdictsToWrite = verdicts([rj(1, 'x.md')]);
+    expect((await runScopeArbitration(pipeline, makeDeps(), cfg)).status).toBe('applied');
+    expect(sessions).toBe(2);
+    expect(pipeline.scopeStallCounts).toEqual({ 1: 0 });
+  });
+
   it('exhausts on a repeating report (stall) without starting a session, and on the rounds cap', async () => {
     plan([st(1, ['a.ts'])]);
     const head = heldBranch('feat-st1', { 'b.ts': 'b2\n' });
     await report(1, { unlisted: ['b.ts'], session_head: head, held_ref: 'feat-st1' });
     const pipeline = makePipeline();
     pipeline.scopeStallCounts = { 1: 1 };
-    pipeline.scopeRoundHistory = { 1: [{ round: 1, failed: ['1:b.ts'], passed: [], approved: [] }] };
+    pipeline.scopeRoundHistory = { 1: [{ round: 1, failed: ['1:b.ts'], approved: [] }] };
     pipeline.scopeReplanCount = 1;
     const res = await runScopeArbitration(pipeline, makeDeps(), cfg);
     expect(res).toMatchObject({ status: 'exhausted', budget: 'stall', subtaskIds: [1], files: ['b.ts'] });
@@ -511,11 +527,11 @@ describe('planner session outcome logging', () => {
     await setupHeld();
     const res = await runScopeArbitration(makePipeline(), makeDeps(), cfg);
     expect(res.status).toBe('exhausted');
-    expect((res as ScopeExhausted).planner).toEqual({ sessions: ['missing'], earlierRounds: 0, earlierValidRounds: 0 });
+    expect((res as ScopeExhausted).planner).toEqual({ sessions: ['missing', 'missing'], earlierRounds: 0, earlierValidRounds: 0 });
     writeScopeBudgetFailReport(spec, res as ScopeExhausted);
     const qa = JSON.parse(readFileSync(path.join(spec, 'qa_report.json'), 'utf-8'));
     expect(qa.criteria[0].notes).toContain(
-      `The planner never produced a valid verdict in this round: 1 session(s) ended missing. There were no earlier scope-arbitration rounds. Planner log: ${LOGP()}`);
+      `The planner never produced a valid verdict in this round: 2 session(s) ended missing, missing. There were no earlier scope-arbitration rounds. Planner log: ${LOGP()}`);
 
     // AC12
     await writeCompletionSummary(spec, 't', { update: vi.fn() } as never, 'implement-failure', { qaAttempt: 0 } as never);
@@ -523,14 +539,14 @@ describe('planner session outcome logging', () => {
   });
 
   describe('AC11 exhausted on entry', () => {
-    const run = async (rec: Record<string, unknown>) => {
+    const run = async (rec: Record<string, unknown>, replans = 1) => {
       plan([st(1, ['a.ts'])]);
       const head = heldBranch('feat-st1', { 'b.ts': 'b2\n' });
       await report(1, { unlisted: ['b.ts'], session_head: head, held_ref: 'feat-st1' });
       const pipeline = makePipeline();
       pipeline.scopeStallCounts = { 1: 1 };
-      pipeline.scopeRoundHistory = { 1: [{ round: 1, failed: ['1:b.ts'], passed: [], approved: [], ...rec }] };
-      pipeline.scopeReplanCount = 1;
+      pipeline.scopeRoundHistory = { 1: [{ round: 1, failed: ['1:b.ts'], approved: [], ...rec }] };
+      pipeline.scopeReplanCount = replans;
       const res = await runScopeArbitration(pipeline, makeDeps(), cfg);
       expect(sessions).toBe(0);
       return res as ScopeExhausted;
@@ -546,14 +562,14 @@ describe('planner session outcome logging', () => {
       expect((await run({ plannerOutcome: 'valid' })).planner!.earlierValidRounds).toBe(1);
     });
     it('legacy approved', async () => {
-      expect((await run({ approved: ['1:b.ts'] })).planner!.earlierValidRounds).toBe(1);
+      expect((await run({ approved: ['1:b.ts'] }, 6)).planner!.earlierValidRounds).toBe(1);
     });
   });
 
   it('AC13 notes unchanged without planner', () => {
     writeScopeBudgetFailReport(spec, { status: 'exhausted', budget: 'stall', subtaskIds: [1], files: ['b.ts'] });
     expect(JSON.parse(readFileSync(path.join(spec, 'qa_report.json'), 'utf-8')).criteria[0].notes).toBe(
-      'The stall budget (consecutive scope-arbitration rounds without progress) was exhausted. Subtask(s) 1 keep changing files outside their plan `files`: b.ts');
+      'The stall budget (consecutive rounds that touched an unapproved file again or got no valid planner verdict) was exhausted. Subtask(s) 1 keep changing files outside their plan `files`: b.ts');
   });
 
   it('AC14 formatScopeBudgetExhaustedLine', () => {

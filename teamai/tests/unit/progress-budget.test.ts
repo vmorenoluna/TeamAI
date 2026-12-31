@@ -43,20 +43,6 @@ describe('assessProgress', () => {
   it('allows brand-new failures by default alongside a resolution', () => {
     const history = [rec(1, ['A'])];
     expect(assessProgress(history, rec(2, ['N'])).progress).toBe(true);
-    expect(assessProgress(history, rec(2, ['N']), { newFailures: 'allow' }).progress).toBe(true);
-  });
-
-  it('blocks brand-new failures when newFailures is "block"', () => {
-    const history = [rec(1, ['A'])];
-    expect(assessProgress(history, rec(2, ['N']), { newFailures: 'block' })).toEqual({
-      progress: false,
-      reason: 'new failure: N',
-    });
-  });
-
-  it('does not treat a previously seen failure as new in block mode', () => {
-    const history = [rec(1, ['A', 'B']), rec(2, ['B', 'C'])];
-    expect(assessProgress(history, rec(3, ['C']), { newFailures: 'block' }).progress).toBe(true);
   });
 });
 

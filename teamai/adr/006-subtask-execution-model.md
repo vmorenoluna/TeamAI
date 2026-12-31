@@ -61,7 +61,7 @@ Single-subtask groups run directly in the main worktree — no isolation needed.
    - **Hold**: the subtask's commits are kept on its own branch `<branch>-st<N>` (or in place, as a fallback, when no separate branch can be made) and a `scope_report-st<N>.json` is written.
    - **Arbitrate**: once per implement pass, the planner runs `plan-revise` in scope-arbitration mode and approves or rejects each out-of-list file, optionally serializing the subtask against others (verdicts in `scope_verdicts.json`).
    - **Integrate**: approved work is integrated without re-running the subtask; if any file was rejected, the subtask re-runs once.
-   - **Budget**: `maxScopeStall` (default 2) and `maxScopeReplans` (default 6) bound the arbitration. Exhausting either fails the task. Arbitration does not count toward the 3-pass incomplete cap.
+   - **Budget**: `maxScopeStall` (default 2) and `maxScopeReplans` (default 6) bound the arbitration. A round stalls when a subtask again changes an unlisted file it was not approved for, or the planner returns no valid verdict; a first violation and newly touched files do not stall. Exhausting either fails the task. Arbitration does not count toward the 3-pass incomplete cap.
 
    The only remaining plain post-session rejection is the no-op check: a session that ended without touching any of its assigned files is rejected and must re-run. See the 2026-10-14 note below.
 
