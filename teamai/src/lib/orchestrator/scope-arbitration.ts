@@ -249,7 +249,7 @@ export function formatScopeBudgetExhaustedLine(outcome: ScopeExhausted, specPath
 /** Write the FAIL `qa_report.json` that explains an exhausted scope-arbitration budget. */
 export function writeScopeBudgetFailReport(specPath: string, exhausted: ScopeExhausted): void {
   const what = exhausted.budget === 'stall'
-    ? 'consecutive scope-arbitration rounds without progress'
+    ? 'consecutive rounds that touched an unapproved file again or got no valid planner verdict'
     : 'total scope-arbitration re-plans';
   writeFileSync(path.join(specPath, 'qa_report.json'), JSON.stringify({
     overall: 'FAIL',
@@ -524,8 +524,8 @@ function budgetCheck(
  *
  * Rate-limited rounds are free: a RateLimitError from the planner session means no verdict was
  * ever produced, so the round's bookkeeping is undone before the error propagates. Without that,
- * the re-entry after the limit resets sees the same unlisted files as a "repeated failure set"
- * and burns the stall budget without the planner having run.
+ * the re-entry after the limit resets sees the same unlisted files as touched again without
+ * approval and burns the stall budget without the planner having run.
  */
 export async function runScopeArbitration(
   pipeline: ScopePipeline, deps: ScopeArbitrationDeps, cfg: ScopeBudgetConfig,
@@ -547,7 +547,7 @@ export async function runScopeArbitration(
     const history = pipeline.scopeRoundHistory[r.subtask_id] ?? [];
     const record = buildScopeRoundRecord({
       subtaskId: r.subtask_id, scopeReplanCount: pipeline.scopeReplanCount ?? 0,
-      unlistedFiles: r.unlisted.map(u => u.path), history,
+      unlistedFiles: r.unlisted.map(u => u.path),
     });
     const assessment = assessScopeProgress(history, record);
     const stall = assessment.progress ? 0 : (pipeline.scopeStallCounts[r.subtask_id] ?? 0) + 1;

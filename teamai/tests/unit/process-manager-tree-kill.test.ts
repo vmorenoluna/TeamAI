@@ -102,7 +102,23 @@ describe('ProcessManager.killSession — process tree', () => {
     setPlatform(platform);
     addSession();
     pm.killSession(id);
+    taskkill.emit('close', 0); // win32 arms the fallback once the tree kill has finished
     await vi.advanceTimersByTimeAsync(5_000);
+    expect(proc.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('win32: a slow taskkill is not overtaken by the SIGKILL fallback', async () => {
+    setPlatform('win32');
+    addSession();
+    pm.killSession(id);
+    pm.killSession(id); // a repeat call must not arm the fallback early
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(proc.kill).not.toHaveBeenCalled();
+
+    taskkill.emit('close', 0);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(proc.kill).not.toHaveBeenCalledWith('SIGKILL');
+    await vi.advanceTimersByTimeAsync(1);
     expect(proc.kill).toHaveBeenCalledWith('SIGKILL');
   });
 

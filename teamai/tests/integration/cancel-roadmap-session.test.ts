@@ -128,6 +128,12 @@ function getPm(): any {
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
+// These tests cover the POSIX kill path (a direct SIGTERM). On Windows killSession
+// runs taskkill first, which process-manager-tree-kill tests cover.
+const originalPlatform = process.platform;
+beforeEach(() => { Object.defineProperty(process, 'platform', { value: 'linux' }); });
+afterEach(() => { Object.defineProperty(process, 'platform', { value: originalPlatform }); });
+
 describe('Cancel Roadmap Session Integration', () => {
   beforeEach(async () => {
     vi.clearAllMocks();

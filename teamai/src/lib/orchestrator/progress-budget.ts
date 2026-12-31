@@ -28,7 +28,6 @@ export function assessProgress(
   history: RoundRecord[],
   current: RoundRecord,
   opts: {
-    newFailures?: 'allow' | 'block';
     /** Keys for which "no longer failing" is not enough: they must be in current.passed to count as resolved. */
     requiresExplicitPass?: (key: string) => boolean;
   } = {},
@@ -43,12 +42,6 @@ export function assessProgress(
   const currentSet = sortedUnique(current.failed);
   const repeated = history.find(r => sameSet(sortedUnique(r.failed), currentSet));
   if (repeated) return { progress: false, reason: `failure set repeats round ${repeated.round}` };
-
-  if (opts.newFailures === 'block') {
-    const everFailed = new Set(history.flatMap(r => r.failed));
-    const added = current.failed.filter(k => !everFailed.has(k));
-    if (added.length > 0) return { progress: false, reason: `new failure: ${added.join(', ')}` };
-  }
 
   const currentFailed = new Set(current.failed);
   const currentPassed = new Set(current.passed);

@@ -33,7 +33,7 @@ export interface TaskPipeline {
   qaRoundHistory?: QaRoundRecord[];
   /** Scope-arbitration re-plans this task has used (hard cap maxScopeReplans; see scope-progress.ts). */
   scopeReplanCount?: number;
-  /** Per-subtask consecutive scope-arbitration rounds without progress. Key = subtask ID. */
+  /** Per-subtask consecutive stalled scope-arbitration rounds (see scope-progress.ts). Key = subtask ID. */
   scopeStallCounts?: Record<number, number>;
   /** Per-subtask scope-arbitration rounds since the last reset, used to judge progress. Key = subtask ID. */
   scopeRoundHistory?: Record<number, ScopeRoundRecord[]>;
@@ -234,8 +234,6 @@ export interface ScopeRoundRecord {
   round: number;
   /** Unlisted files the subtask touched this round. */
   failed: string[];
-  /** Files rejected in an earlier round that are no longer touched. */
-  passed: string[];
   /** Files the planner approved (recorded once the verdict is applied). */
   approved: string[];
   /** Outcome of the round's last planner session (absent on records persisted before it existed; ignored by progress assessment). */

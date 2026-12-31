@@ -129,6 +129,8 @@ export interface AgentSession {
   wasExplicitlyKilled?: boolean;
   /** True once a Windows process-tree kill has been issued for this session (at most one). */
   treeKillIssued?: boolean;
+  /** True once that tree kill has finished, successfully or not. */
+  treeKillSettled?: boolean;
   /**
    * Per-session EventEmitter scoped to this session only.
    * Used by {@link waitForCompletion} to avoid piling listeners
@@ -461,7 +463,7 @@ export class ProcessManager extends EventEmitter {
       session.status = session.status === 'error' ? 'error' : 'done';
       // SIGKILL fallback after a grace period if the process ignores SIGTERM
       // Use exitCode instead of process.killed (killed is set synchronously by SIGTERM below)
-      setTimeout(() => {
+      const armSigkillFallback = () => setTimeout(() => {
         try {
           const s = this.sessions.get(sessionId);
           if (s && s.process.exitCode === null) {
@@ -487,7 +489,13 @@ export class ProcessManager extends EventEmitter {
               } catch (err) {
                 warn('process-manager', `SIGTERM for session ${sessionId} failed`, err);
               }
+              // Armed only now: killing the root while taskkill is still walking
+              // the tree (it can take well over 5 s) would orphan its descendants.
+              session.treeKillSettled = true;
+              armSigkillFallback();
             });
+          } else if (!session.treeKillIssued || session.treeKillSettled) {
+            armSigkillFallback();
           }
         } else {
           // POSIX needs no tree/group kill: the native CLI reaps its own foreground
@@ -495,6 +503,7 @@ export class ProcessManager extends EventEmitter {
           // their own process group so a group kill would not reach them anyway,
           // and deliberately detached wakeup jobs (`nohup ... & disown`) must survive.
           proc.kill('SIGTERM');
+          armSigkillFallback();
         }
       } catch (err) {
         warn('process-manager', `Failed to kill session ${sessionId}`, err);

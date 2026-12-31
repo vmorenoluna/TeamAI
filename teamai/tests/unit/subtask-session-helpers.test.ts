@@ -686,7 +686,7 @@ describe('scope hold and arbitration (real git)', async () => {
 
       await runImplement(pipeline, realDeps());
 
-      expect(sessionCount).toBe(1);
+      expect(sessionCount).toBe(2);
       expect(pipeline.phase).toBe('failed');
       const qa = readJson('qa_report.json');
       expect(qa.fail_type).toBe(ORCHESTRATOR_FAIL_TYPE);
@@ -697,7 +697,7 @@ describe('scope hold and arbitration (real git)', async () => {
       expect(() => git(repo, 'rev-parse', '--verify', 'feat-st1')).not.toThrow();
     });
 
-    it('fails without a second session when the next round repeats the first report', async () => {
+    it('fails without a third session when a rejected file comes back twice', async () => {
       const s1 = st(1, ['a.ts']);
       writePlan([s1]);
       await holdParallel(s1, { 'b.ts': 'b\nb2\n' }, ['b.ts']);
@@ -707,12 +707,19 @@ describe('scope hold and arbitration (real git)', async () => {
       await runImplement(pipeline, realDeps());
       expect(sessionCount).toBe(1);
 
-      // The coder redoes the same out-of-scope change: a second report with the same unlisted file.
+      // The coder redoes the rejected change: the planner rules once more.
       await holdParallel(s1, { 'b.ts': 'b\nb3\n' }, ['b.ts']);
       writePlan([{ ...s1, completed: false }]);
       await runImplement(pipeline, realDeps());
+      expect(sessionCount).toBe(2);
+      expect(pipeline.phase).not.toBe('failed');
 
-      expect(sessionCount).toBe(1);
+      // A second repeat spends the default stall budget.
+      await holdParallel(s1, { 'b.ts': 'b\nb4\n' }, ['b.ts']);
+      writePlan([{ ...s1, completed: false }]);
+      await runImplement(pipeline, realDeps());
+
+      expect(sessionCount).toBe(2);
       expect(pipeline.phase).toBe('failed');
       expect(readJson('qa_report.json').criteria[0].criterion).toBe('Scope arbitration budget');
       expect(existsSync(join(specDir, 'scope_report-st1.json'))).toBe(true);

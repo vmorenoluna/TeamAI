@@ -11,7 +11,7 @@ const QA_ATTEMPTS_TOOLTIP =
 const QA_ROUNDS_TOOLTIP =
   'Hard cap on the total number of QA rounds for a task, whether or not the rounds make progress. Bounds fix/undo oscillation, QA finding new issues every round, and token spend. Spec revisions do not reset it; Retry and human Request Changes (other than to the Analyst) do. Must be at least Max QA attempts. Default: 3 × Max QA attempts (9).';
 const SCOPE_STALL_TOOLTIP =
-  "Consecutive scope-arbitration rounds in which a subtask's set of files changed outside its listed files stops shrinking before the task fails. A round makes progress when that set gets smaller. Default: 2.";
+  "Consecutive scope-arbitration rounds a subtask may stall before the task fails. A round stalls when the subtask again changes an unlisted file it was not approved for, or the planner returns no valid verdict. A first violation and new files do not count. Default: 2.";
 const SCOPE_REPLANS_TOOLTIP =
   'Hard cap on the total number of scope-arbitration sessions per task, whether or not the rounds make progress; exhausting it fails the task. Must be at least Max scope stall. Default: 3 × Max scope stall (6).';
 

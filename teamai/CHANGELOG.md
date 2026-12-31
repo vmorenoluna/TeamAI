@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- On Windows, killing an agent session no longer leaks its tool processes when `taskkill` takes longer than 5 seconds: the `SIGKILL` fallback now starts after the tree kill finishes.
+
+- A task no longer fails its scope-arbitration stall budget before the planner has ruled. A subtask's first violation, and any new file it touched later, counted as a stall, so with the default `maxScopeStall` of 2 an approved file followed by a different one failed the task without a planner session. A round now stalls only when the subtask again changes an unlisted file it was not approved for, or the planner returns no valid verdict. `maxScopeReplans` still bounds the total number of sessions.
+
 - `output.log` now says what happened to every scope-arbitration planner session. Each session logs a start line and a classified outcome line (valid verdicts, invalid verdicts, no verdict file, unparseable verdict file, rate-limited, killed, exited non-zero, or failed to start), with the path of `output-scope-replan.log` and any error result text, so a planner that died on a usage limit no longer has to be diagnosed by reading three logs. When a scope budget is exhausted, the failure report and the `[SCOPE-BUDGET]` log line now also say whether the planner ever produced a valid verdict, which tells a budget spent on sessions that never ran apart from one spent on repeated bad verdicts
 
 - A running but slow Docker is no longer reported as "Docker is not running". The availability check gave `docker info` 2 seconds, and a loaded Docker Desktop can need 30 or more, so container-mode projects could not start or retry tasks. Every Docker query now has 60 seconds, and if the engine still does not answer, the error and dialog say Docker did not respond instead of asking you to start it. App startup no longer waits for the check: only resuming interrupted tasks, auto mode, and runs of projects with no `container.json` wait for its answer
