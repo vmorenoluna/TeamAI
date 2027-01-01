@@ -56,6 +56,8 @@ describe('runSensors — where the command runs', () => {
     expect(args.slice(0, 5)).toEqual(['exec', '-u', 'vscode', '-w', '/workspaces/proj/.worktrees/wt']);
     expect(args.slice(-4)).toEqual(['abc123', 'sh', '-c', 'sbt test']);
     expect(args).toContain('SENSOR_CWD=/workspaces/proj/.worktrees/wt');
+    expect(args).toContain('GIT_CONFIG_KEY_0=core.trustctime');
+    expect(args).toContain('GIT_CONFIG_VALUE_0=false');
     expect(args.some(a => a.startsWith('SENSOR_OUTPUT=/workspaces/proj/mapped/'))).toBe(true);
   });
 

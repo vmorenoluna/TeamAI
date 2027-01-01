@@ -138,6 +138,25 @@ describe('ProcessManager createSession — Docker container mode', () => {
     );
   });
 
+  it('runs container sessions with git ignoring ctime, and leaves host sessions alone', async () => {
+    mockReadContainerConfig.mockReturnValue({ enabled: true });
+    mockEnsureContainer.mockResolvedValue({ containerId: 'container-abc', remoteWorkspaceFolder: '/workspace' });
+    mockHostToContainerPath.mockReturnValue('/workspace/src');
+    mockSpawn.mockImplementation(() => createMockProcess());
+    const session = { taskId: 'task-git', role: 'coder' as const, cwd: '/host/project', projectRoot: '/host/project' };
+
+    await pm.createSession(session);
+    expect(mockSpawn.mock.calls[0][1]).toEqual(expect.arrayContaining([
+      '-e', 'GIT_CONFIG_COUNT=1',
+      '-e', 'GIT_CONFIG_KEY_0=core.trustctime',
+      '-e', 'GIT_CONFIG_VALUE_0=false',
+    ]));
+
+    mockReadContainerConfig.mockReturnValue({ enabled: false });
+    await pm.createSession(session);
+    expect(mockSpawn.mock.calls[1][2].env.GIT_CONFIG_KEY_0).toBe(process.env.GIT_CONFIG_KEY_0);
+  });
+
   it('includes env flags when env is provided', async () => {
     mockReadContainerConfig.mockReturnValue({ enabled: true });
     mockEnsureContainer.mockResolvedValue({

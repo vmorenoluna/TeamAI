@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, writeFileSync, appendFileSync } from 'fs';
 import path from 'path';
 import { warn } from './logger';
 import { getToolPath } from './tool-checker';
+import { containerGitEnvFlags } from './container-git-env';
 import { randomUUID } from 'crypto';
 
 const execFileAsync = promisify(execFile);
@@ -177,6 +178,7 @@ export async function runSensors(
             ...Object.entries({ ...envVars, SENSOR_OUTPUT: c.mapPath(outputPath), SENSOR_CWD: c.cwd })
               .flatMap(([k, v]) => ['-e', `${k}=${v}`]),
             '-e', `${RUN_TAG}=${runId}`,
+            ...containerGitEnvFlags(),
             c.containerId, 'sh', '-c', sensor.command,
           ],
           { timeout, maxBuffer: 1024 * 1024 },

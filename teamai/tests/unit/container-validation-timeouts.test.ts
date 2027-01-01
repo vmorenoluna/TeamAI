@@ -93,6 +93,14 @@ describe('validation step execution', () => {
     expect(timeouts).toEqual([30 * MIN, 60 * MIN]);
   });
 
+  it('runs each step with git ignoring ctime', async () => {
+    mockExec.mockReturnValue('ok');
+    await manager().validateContainer(root);
+    for (const [, args] of mockExec.mock.calls) {
+      expect(args).toEqual(expect.arrayContaining(['-e', 'GIT_CONFIG_KEY_0=core.trustctime', '-e', 'GIT_CONFIG_VALUE_0=false']));
+    }
+  });
+
   it('reports a step stopped at its limit, with the message at the end of the error', async () => {
     mockExec.mockImplementation((_f: string, args: string[]) =>
       args.includes('test-cmd') ? Object.assign(new Error('killed'), { killed: true, stdout: 'partial test output' }) : 'ok');

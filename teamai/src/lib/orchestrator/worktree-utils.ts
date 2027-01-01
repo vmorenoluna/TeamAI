@@ -4,6 +4,7 @@ import { existsSync, readFileSync, writeFileSync, unlinkSync, renameSync, rmSync
 import path from 'path';
 import { readContainerConfig, readContainerRemoteUser, containerManager, hostToContainerPath } from '../container-manager';
 import { getToolPath } from '../tool-checker';
+import { containerGitEnvFlags } from '../container-git-env';
 import { warn as logWarn } from '../logger';
 
 const execFileAsync = promisify(execFile);
@@ -410,7 +411,7 @@ async function execGitOnce(args: string[], hostCwd: string, projectRoot: string)
       const remoteUser = readContainerRemoteUser(projectRoot);
       const gitEnv = worktreeGitEnv(hostCwd, projectRoot, info.remoteWorkspaceFolder);
       const envFlags = Object.entries(gitEnv).flatMap(([k, v]) => ['-e', `${k}=${v}`]);
-      return await runFile(getToolPath('docker'), ['exec', '-u', remoteUser, ...envFlags, '-w', containerCwd, info.containerId, 'git', ...mappedArgs]);
+      return await runFile(getToolPath('docker'), ['exec', '-u', remoteUser, ...containerGitEnvFlags(), ...envFlags, '-w', containerCwd, info.containerId, 'git', ...mappedArgs]);
     }
   }
   const gitEnv = args[0] !== 'worktree' ? worktreeGitEnv(hostCwd, projectRoot) : {};

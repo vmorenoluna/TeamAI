@@ -5,6 +5,7 @@ import { EventEmitter } from 'events';
 import path from 'path';
 import { warn as logWarn, log } from './logger';
 import { getToolPath } from './tool-checker';
+import { containerGitEnvFlags } from './container-git-env';
 import { getDockerEngineProblem, setDockerEngineProblem, DOCKER_COMMAND_TIMEOUT_MS, type DockerEngineProblem, type DockerAvailabilityCache } from './container-engine';
 import { assertNotApiProcess } from './process-role';
 import { logToOutput } from './orchestrator/helpers';
@@ -753,7 +754,7 @@ export class ContainerManager extends EventEmitter {
           // As the devcontainer's remoteUser, like agent sessions: running as root
           // leaves root-owned files in node_modules/build output that the real user
           // (and the next install) then cannot touch.
-          'exec', '-i', '-u', readContainerRemoteUser(projectRoot), '-w', workdir, record.containerId!, 'sh', '-c', step.command,
+          'exec', '-i', '-u', readContainerRemoteUser(projectRoot), ...containerGitEnvFlags(), '-w', workdir, record.containerId!, 'sh', '-c', step.command,
         ], { timeout: validation.validationStepTimeoutMs(projectRoot, step.name) });
         step.status = 'passed';
         step.output = stdout.slice(-2000); // keep last 2KB for display
