@@ -7,6 +7,7 @@ import * as pty from 'node-pty';
 import { readFileSync, existsSync, appendFileSync, writeFileSync, unlinkSync } from 'fs';
 import { containerManager, readContainerConfig, readContainerRemoteUser, hostToContainerPath } from './container-manager';
 import { getToolPath } from './tool-checker';
+import { CONTAINER_GIT_ENV } from './container-git-env';
 import { log, warn } from './logger';
 import { assertNotApiProcess } from './process-role';
 import { killWindowsProcessTree } from './process-tree';
@@ -231,7 +232,7 @@ export class ProcessManager extends EventEmitter {
         await containerManager.ensureContainer(opts.projectRoot, opts.logFile);
 
       const containerCwd = hostToContainerPath(opts.cwd, opts.projectRoot, remoteWorkspaceFolder);
-      const containerEnv = { ...(opts.env ?? {}) };
+      const containerEnv: Record<string, string | undefined> = { ...CONTAINER_GIT_ENV, ...(opts.env ?? {}) };
       if (opts.specDir) {
         containerEnv.TEAMAI_SPEC_DIR = hostToContainerPath(opts.specDir, opts.projectRoot, remoteWorkspaceFolder);
       }

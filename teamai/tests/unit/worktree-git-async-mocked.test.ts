@@ -17,6 +17,7 @@ vi.mock('../../src/lib/tool-checker', () => ({ getToolPath: (t: string) => t }))
 
 import { execGit, execGitCapture } from '../../src/lib/orchestrator/worktree-utils';
 import { readContainerConfig, containerManager } from '../../src/lib/container-manager';
+import { containerGitEnvFlags } from '../../src/lib/container-git-env';
 
 function resolveWith(stdout = '') {
   mockExecFile.mockImplementation((...a: unknown[]) => {
@@ -40,7 +41,7 @@ describe('execGit / execGitCapture routing (AC5)', () => {
     await execGit(['status'], '/host/proj', '/host/proj');
     const [file, args] = mockExecFile.mock.calls[0];
     expect(file).toBe('docker');
-    expect(args).toEqual(['exec', '-u', 'node', '-w', '/workspaces/proj', 'c1', 'git', 'status']);
+    expect(args).toEqual(['exec', '-u', 'node', ...containerGitEnvFlags(), '-w', '/workspaces/proj', 'c1', 'git', 'status']);
   });
 
   it('keeps worktree subcommands on the host even in container mode', async () => {
