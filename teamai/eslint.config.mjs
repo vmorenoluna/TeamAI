@@ -510,6 +510,20 @@ const eslintConfig = defineConfig([
       "local/no-bare-catch": "error",
     },
   },
+  // A hand-written claude stub is easy to get wrong: on Windows a claude.cmd is
+  // never picked up by spawn(), so the test runs the real CLI instead.
+  {
+    files: ["tests/**/*.{ts,tsx}"],
+    ignores: ["tests/utils/claude-stub.ts"],
+    rules: {
+      "no-restricted-syntax": ["error", {
+        selector:
+          "CallExpression[callee.name=/^(join|resolve)$/] > Literal[value=/^claude[.](cmd|bat|exe)$/], " +
+          "CallExpression[callee.name=/^writeFile/] > CallExpression[callee.name=/^(join|resolve)$/] > Literal[value='claude']",
+        message: "Use installClaudeStub from tests/utils/claude-stub to fake the claude CLI.",
+      }],
+    },
+  },
   // Allow underscore-prefixed unused variables (intentionally ignored)
   // Covers source, test, and Electron main-process files
   {
