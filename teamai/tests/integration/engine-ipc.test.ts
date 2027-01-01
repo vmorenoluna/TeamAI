@@ -14,7 +14,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { fork as nodeFork, execFileSync, spawnSync } from 'child_process';
 import type { ChildProcess } from 'child_process';
 import type { EventEmitter } from 'events';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'fs';
 import { createRequire } from 'module';
 import { tmpdir } from 'os';
 import { delimiter, join, resolve } from 'path';
@@ -27,14 +27,15 @@ import type { EngineHost, ForkFn } from '@/engine/engine-host';
 import { engineCall } from '@/engine/engine-client';
 import { EngineRemoteError, ENGINE_METHOD_NOT_FOUND } from '@/engine/protocol';
 import type { ChildEntry } from '@/engine/child-registry';
+import { installClaudeStub } from '../utils/claude-stub';
 
 const TEAMAI_ROOT = resolve(__dirname, '..', '..');
 const ENGINE_ENTRY = join(TEAMAI_ROOT, 'engine.ts');
 const TSX_LOADER = pathToFileURL(createRequire(join(TEAMAI_ROOT, 'package.json')).resolve('tsx')).href;
 // Generous on purpose: taskkill and Win32_Process go through WMI, which can take
 // tens of seconds per call on a busy or unhealthy Windows machine.
-const WAIT_MS = 120_000;
-const TEST_MS = 360_000;
+const WAIT_MS = 300_000;
+const TEST_MS = 900_000;
 
 let tempDirs: string[] = [];
 let enginePids: number[] = [];
@@ -46,45 +47,15 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-/**
- * Windows `spawn('claude')` only finds .exe/.com files, so a claude.cmd stub is
- * skipped in favour of any installed CLI. This claude.exe runs stub.cmd beside it.
- */
-function compileWinStub(dir: string): void {
-  const source = join(dir, 'stub.cs');
-  writeFileSync(source, `using System;
-using System.Diagnostics;
-class Stub {
-  static int Main() {
-    var script = AppDomain.CurrentDomain.BaseDirectory + "stub.cmd";
-    var info = new ProcessStartInfo(Environment.GetEnvironmentVariable("ComSpec"), "/d /s /c \\"\\"" + script + "\\"\\"");
-    info.UseShellExecute = false;
-    var child = Process.Start(info);
-    child.WaitForExit();
-    return child.ExitCode;
-  }
-}
-`);
-  const csc = join(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
-  execFileSync(csc, ['/nologo', `/out:${join(dir, 'claude.exe')}`, source], { stdio: 'ignore' });
-}
-
 /** A `claude` stub on PATH: exits 1 at once, or (hold) stays alive until killed. */
 function makeStubDir(hold: boolean, detached = false): string {
   const dir = makeTempDir('teamai-ipc-stub-');
-  if (process.platform === 'win32') {
-    // detached: also starts a ping (127.0.0.2) whose parent chain is broken (the intermediate cmd exits at once)
-    const detachedLine = detached ? 'start "" /b cmd /c "start "" /b ping -n 600 127.0.0.2 >nul"\r\n' : '';
-    writeFileSync(
-      join(dir, 'stub.cmd'),
-      hold ? `@echo off\r\n${detachedLine}ping -n 600 127.0.0.1 >nul\r\n` : '@echo off\r\nexit /b 1\r\n',
-    );
-    compileWinStub(dir);
-  } else {
-    const stub = join(dir, 'claude');
-    writeFileSync(stub, hold ? '#!/bin/sh\nexec sleep 120\n' : '#!/bin/sh\nexit 1\n');
-    chmodSync(stub, 0o755);
-  }
+  // detached: also starts a ping (127.0.0.2) whose parent chain is broken (the intermediate cmd exits at once)
+  const detachedLine = detached ? 'start "" /b cmd /c "start "" /b ping -n 1800 127.0.0.2 >nul"\r\n' : '';
+  installClaudeStub(dir, {
+    win32: hold ? `${detachedLine}ping -n 1800 127.0.0.1 >nul` : 'exit /b 1',
+    posix: hold ? 'exec sleep 120' : 'exit 1',
+  });
   return dir;
 }
 

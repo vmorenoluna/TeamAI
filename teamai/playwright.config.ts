@@ -2,6 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 import { randomUUID } from 'crypto';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { createClaudeTrap } from './tests/utils/claude-trap';
 
 // Playwright re-evaluates this file in every worker process. The run's dir is generated once
 // (main process) and handed down through the environment, so the server, globalSetup and
@@ -14,6 +15,14 @@ process.env.TEAMAI_E2E_RUN_DIR = TEMP_CONFIG_DIR;
 // Set in the Playwright process so globalSetup inherits it.
 // webServer is a separate process — its env is set in webServer.env below.
 process.env.TEAMAI_CONFIG_DIR = TEMP_CONFIG_DIR;
+
+// No E2E run may reach a real claude CLI: the server gets a PATH with a trap first.
+// Created once, like the config dir above; globalTeardown fails the run if it ran.
+if (!process.env.TEAMAI_E2E_CLAUDE_TRAP) {
+  const trap = createClaudeTrap();
+  process.env.TEAMAI_E2E_CLAUDE_TRAP = trap.dir;
+  process.env.PATH = trap.path;
+}
 
 export default defineConfig({
   testDir: './tests/e2e',

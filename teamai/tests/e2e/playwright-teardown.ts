@@ -8,6 +8,7 @@
  */
 
 import { rmSync, existsSync } from 'fs';
+import { closeClaudeTrap } from '../utils/claude-trap';
 
 async function globalTeardown() {
   console.log('[playwright-teardown] Cleaning up E2E artifacts…');
@@ -24,6 +25,10 @@ async function globalTeardown() {
   }
 
   console.log('[playwright-teardown] Cleanup complete.');
+
+  const trap = process.env.TEAMAI_E2E_CLAUDE_TRAP;
+  const launched = trap ? closeClaudeTrap(trap) : null;
+  if (launched) throw new Error(launched);
 }
 
 export default globalTeardown;

@@ -13,9 +13,11 @@ import { mkdtempSync, rmSync, readdirSync, statSync, realpathSync } from 'fs';
 import { tmpdir, homedir } from 'os';
 import { join } from 'path';
 import { restoreNodeEnv } from './node-env';
+import { closeClaudeTrap, createClaudeTrap } from './utils/claude-trap';
 
 const TEST_PREFIX = '.teamai-test-';
 let configRoot: string | undefined;
+let claudeTrap: string | undefined;
 
 /**
  * When vitest runs inside a git hook (e.g. the pre-commit hook running
@@ -48,6 +50,11 @@ export function setup() {
   // real user config dir (e.g. a test that clears TEAMAI_CONFIG_DIR and forgets to
   // mock homedir).
   process.env.TEAMAI_TEST_FORBIDDEN_CONFIG = join(homedir(), '.teamai');
+
+  // No test may reach a real claude CLI: workers inherit a PATH with a trap first.
+  const trap = createClaudeTrap();
+  claudeTrap = trap.dir;
+  process.env.PATH = trap.path;
 
   // Per-test cleanup is handled by afterEach hooks.
   // The global teardown handles any leftovers from crashed tests.
@@ -82,5 +89,12 @@ export function teardown() {
 
   if (configRoot) {
     try { rmSync(configRoot, { recursive: true, force: true }); } catch { /* best-effort */ }
+  }
+
+  const launched = claudeTrap ? closeClaudeTrap(claudeTrap) : null;
+  if (launched) {
+    // Vitest only logs a teardown error, so set the exit code too.
+    console.error(launched);
+    process.exitCode = 1;
   }
 }
